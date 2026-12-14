@@ -374,11 +374,11 @@
       oops = 0
       DO i = 1, model_config_rec % max_dom
          IF ( .NOT. model_config_rec % grid_allowed(i) ) CYCLE
-         IF ( model_config_rec%bl_mynn_3dtke .eq. 1) THEN
+         IF ( model_config_rec%bl_mynn_3dtke(i) > 0) THEN
             IF ( model_config_rec%bl_pbl_physics(i) .EQ. MYNNPBLSCHEME ) THEN
-               model_config_rec % km_opt(i) .EQ. 6
+               model_config_rec % km_opt(i) = 6
             ELSE
-               model_config_rec%bl_mynn_3dtke = 0
+               model_config_rec%bl_mynn_3dtke(i) = 0
                oops = oops + 1
             END IF
          END IF
