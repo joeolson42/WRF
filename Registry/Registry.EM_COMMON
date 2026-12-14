@@ -2515,6 +2515,7 @@ rconfig   integer     bl_mynn_mixaerosols namelist,physics      max_domains    1
 rconfig   integer     bl_mynn_mixnumcon   namelist,physics      max_domains    0       irh      "bl_mynn_mixnumcon"             "0:off,1:activate mixing of number concentrations (qnc, qni) in MYNN"      ""
 rconfig   integer     bl_mynn_diags3d     namelist,physics      max_domains    0       irh      "bl_mynn_diags3d"               "0:off,1:Allocate/output 3D updraft arrays,2:downdraft arrays"           ""
 rconfig   integer     bl_mynn_diags2d     namelist,physics      max_domains    0       irh      "bl_mynn_diags2d"               "0:off,1:realtime mode-output some 2d diags,2:research mode-output all 2d diags"    ""
+rconfig   integer     bl_mynn_3dtke       namelist,physics      max_domains    0       irh      "bl_mynn_3dtke"                 "0:off,1:activate"                                      ""
 rconfig   integer     bl_mynn_cloudmix    namelist,physics      max_domains    1       irh      "bl_mynn_cloudmix"              "0:off,1:activate mixing of all cloud mass species"     ""
 rconfig   integer     bl_mynn_mixqt       namelist,physics      max_domains    0       irh      "bl_mynn_mixqt"                 "0:mix moisture species separate,1: mix total water"    ""
 rconfig   integer     bl_mynn_ess         namelist,physics      max_domains    0       irh      "bl_mynn_ess"                   "0:buoyancy flux functions,1: OGorman (2011)"           ""

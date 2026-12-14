@@ -368,6 +368,27 @@
       ENDDO
 
 !-----------------------------------------------------------------------
+! Make sure bl_mynn_3dtke=1 is only used with MYNN-EDMF.
+!-----------------------------------------------------------------------
+      
+      oops = 0
+      DO i = 1, model_config_rec % max_dom
+         IF ( .NOT. model_config_rec % grid_allowed(i) ) CYCLE
+         IF ( model_config_rec%bl_mynn_3dtke .eq. 1) THEN
+            IF ( model_config_rec%bl_pbl_physics(i) .EQ. MYNNPBLSCHEME ) THEN
+               model_config_rec % km_opt(i) .EQ. 6
+            ELSE
+               model_config_rec%bl_mynn_3dtke = 0
+               oops = oops + 1
+            END IF
+         END IF
+      ENDDO ! Loop over domains
+      IF ( oops .GT. 0 ) THEN
+         wrf_err_message = 'Need MYNN-EDMF for bl_mynn_3dtke = 1, resetting to 0'
+         CALL wrf_debug ( 1, wrf_err_message )
+      END IF
+
+!-----------------------------------------------------------------------
 ! Check  MAD-WRF configuration
 !-----------------------------------------------------------------------
       DO i = 1, model_config_rec % max_dom
