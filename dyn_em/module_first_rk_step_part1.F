@@ -1270,6 +1270,9 @@ BENCH_START(pbl_driver_tim)
      &        ,DQKE=grid%dqke,QWT=grid%qWT                                &
      &        ,QSHEAR=grid%qSHEAR,QBUOY=grid%qBUOY,QDISS=grid%qDISS       &
      &        ,tke_budget=config_flags%tke_budget                         &
+     &        ,bl_mynn_3dtke=config_flags%mynn_bl_3dtke                   &
+     &        ,def_2=grid%def_2,def_3=grid%def_3                          &
+     &        ,dku3d_h=grid%dku3d_h,dku3d_e=grid%dku3d_e                  &
      &        ,bl_mynn_cloudpdf=config_flags%bl_mynn_cloudpdf             &
      &        ,bl_mynn_mixlength=config_flags%bl_mynn_mixlength           &
      &        ,qc_bl=grid%qc_bl,qi_bl=grid%qi_bl,cldfra_bl=grid%cldfra_bl &

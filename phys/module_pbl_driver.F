@@ -49,6 +49,8 @@ CONTAINS
                  ,qke_adv,bl_mynn_tkeadvect                        &
                  ,tsq,qsq,cov,rmol,ch,qcg,grav_settling            & 
                  ,dqke,qWT,qSHEAR,qBUOY,qDISS,tke_budget           &
+                 ,def_2,def_3,dku3d_h,dku3d_e                      &
+                 ,bl_mynn_3dtke                                    &
                  ,bl_mynn_closure,bl_mynn_cloudpdf                 &
                  ,bl_mynn_mixlength                                &
                  ,qc_bl,qi_bl,cldfra_bl                            &
@@ -586,7 +588,8 @@ CONTAINS
           INTENT(INOUT) ::        tsq,qsq,cov, & !,k_m,k_h,k_q &
                                   qke,Sh3d,Sm3d,               &
                                   dqke,qWT,qSHEAR,qBUOY,qDISS, &
-                                  qc_bl,qi_bl,cldfra_bl
+                                  qc_bl,qi_bl,cldfra_bl,       &
+                                  def_2,def_3,dku3d_h,dku3d_e
 
    REAL, OPTIONAL, DIMENSION( ims:ime, kms:kme, jms:jme ),     &
           INTENT(INOUT) ::         edmf_a,edmf_w,edmf_thl,     & !JOE- MYNN edmf
@@ -609,6 +612,7 @@ CONTAINS
                                      bl_mynn_cloudmix,         &
                                      bl_mynn_mixqt,            &
                                      bl_mynn_ess,              &
+                                     bl_mynn_3dtke,            &
                                      tke_budget
 
    REAL, OPTIONAL, INTENT(IN)  :: bl_mynn_closure
@@ -1716,8 +1720,8 @@ CONTAINS
                    &qke=qke,qke_adv=qke_adv,Sh3d=Sh3d,Sm3d=Sm3d,         &
 #if (WRF_CHEM == 1)
                    &mix_chem=mynn_chem_vertmx,                           &
-                   &chem3d=chem,vd3d=vd(:,1,:,:),nchem=nchem,kdvel=kdvel,&
-                   &ndvel=ndvel,num_vert_mix=num_vert_mix,               &
+                   &chem3d=chem,vd3d=vd(:,kts,:,:),                      &
+                   &nchem=nchem,ndvel=ndvel,num_vert_mix=num_vert_mix,   &
 !                   &FRP_MEAN=FRP_MEAN,EMIS_ANT_NO=EMIS_ANT_NO,           & !to be included soon
 !                   &enh_mix=enh_vermix,                                  & !to be included soon
 #endif
@@ -1734,6 +1738,7 @@ CONTAINS
                    &el_pbl=el_pbl,                                       &
                    &dqke=dqke,                                           &
                    &qWT=qWT,qSHEAR=qSHEAR,qBUOY=qBUOY,qDISS=qDISS,       &
+                   &def_2=def_2,def_3=def_3,dku3d_h=dku3d_h,dku3d_e=dku3d_e,&
                    &qc_bl=qc_bl,qi_bl=qi_bl,cldfra_bl=cldfra_bl,         &
                    &edmf_a=edmf_a,edmf_w=edmf_w,edmf_qt=edmf_qt,         &
                    &edmf_thl=edmf_thl,edmf_ent=edmf_ent,edmf_qc=edmf_qc, &
@@ -1765,6 +1770,7 @@ CONTAINS
                    &bl_mynn_cloudmix=bl_mynn_cloudmix,                   &
                    &bl_mynn_mixqt=bl_mynn_mixqt,                         &
                    &bl_mynn_closure=bl_mynn_closure,                     &
+                   &bl_mynn_3dtke=bl_mynn_3dtke,                         &
                    &bl_mynn_ess=bl_mynn_ess,                             &
                    &spp_pbl=spp_pbl,pattern_spp=pattern_spp_pbl,         &
                    &F_QC=flag_qc,F_QI=flag_qi,F_QS=flag_qs,              &
