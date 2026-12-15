@@ -5,7 +5,7 @@
 
     USE module_bc, only: set_physical_bc3d, set_physical_bc2d ! XZ
     USE module_state_description, only: p_m23, p_m13, p_m22, p_m33, p_r23, p_r13, p_r12, p_m12, p_m11, &
-                                        P_QNS, P_QNR, P_QNG, P_QT, P_QNH, P_QVOLG ! XZ
+                                        P_QNS, P_QNR, P_QNG, P_QT, P_QNH, P_QVOLG, P_QKE_ADV ! XZ
     USE module_big_step_utilities_em, only: grid_config_rec_type, param_first_scalar, p_qv, p_qi, p_qc
     USE module_model_constants
 
@@ -1205,6 +1205,7 @@
                                 msftx, msfty,                            &
                                 zx, zy,                                  &
                                 hpbl,dlk,xkmv_meso,                      & !XZ
+                                dku3d_h, dku3d_e,                        & ! km_opt=6
                                 ids, ide, jds, jde, kds, kde,            &
                                 ims, ime, jms, jme, kms, kme,            &
                                 its, ite, jts, jte, kts, kte             )
@@ -1270,6 +1271,10 @@
 
     REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT ) & 
     :: xkmv_meso
+
+! km_opt=6: horizontal diffusivities (momentum, scalars) from the MYNN-EDMF
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )    &
+    :: dku3d_h, dku3d_e
 !
  
 ! Local variables.
@@ -1314,6 +1319,27 @@
                                ids, ide, jds, jde, kds, kde,            &
                                ims, ime, jms, jme, kms, kme,            &
                                its, ite, jts, jte, kts, kte             )
+      CASE (6)
+        IF ( config_flags%bl_mynn_3dtke .GT. 0 ) THEN
+! blended with the MYNN-EDMF: horizontal diffusivities come from the PBL scheme
+            CALL mynn_3dtke_km( config_flags, xkmh, xkmv,               &
+                               xkhh, xkhv, dku3d_h, dku3d_e,            &
+                               dx, dy, dt, mix_upper_bound,             &
+                               msftx, msfty,                            &
+                               ids, ide, jds, jde, kds, kde,            &
+                               ims, ime, jms, jme, kms, kme,            &
+                               its, ite, jts, jte, kts, kte             )
+        ELSE
+! stand-alone 3D-TKE scheme (same formulation as km_opt=5)
+            CALL tke_km_6(     config_flags, xkmh, xkmv,                &
+                               xkhh, xkhv, tke, p8w, t8w, theta,        &
+                               rdz, rdzw, dx, dy, msftx, msfty,         &
+                               hpbl,dlk,xkmv_meso,                      &
+                               defor11,defor22,defor12,zx,zy,           &
+                               ids, ide, jds, jde, kds, kde,            &
+                               ims, ime, jms, jme, kms, kme,            &
+                               its, ite, jts, jte, kts, kte             )
+        ENDIF
       CASE (3)
             CALL smag_km(      config_flags, xkmh, xkmv,                &
                                xkhh, xkhv, BN2, div,                    &
@@ -3017,8 +3043,12 @@ SUBROUTINE horizontal_diffusion_2 ( rt_tendf, ru_tendf, rv_tendf, rw_tendf,    &
                                    ims, ime, jms, jme, kms, kme,           &
                                    its, ite, jts, jte, kts, kte           )
 
+! km_opt=6: the TKE is diffused horizontally in the stand-alone 3D-TKE scheme. When it is blended
+! with the MYNN-EDMF, the TKE is the MYNN TKE and its horizontal transport is done through def_3.
+
     IF ( ((km_opt .eq. 2) .and. (.not.config_flags%tke_mix2_off))          & !XZ
-        .or. (km_opt .eq. 5) )                                             & !XZ
+        .or. (km_opt .eq. 5)                                               & !XZ
+        .or. ((km_opt .eq. 6) .and. (config_flags%bl_mynn_3dtke .eq. 0)) ) &
     CALL horizontal_diffusion_s  ( tke_tendf(ims,kms,jms),                 &
                                    config_flags,                           &
                                    tke(ims,kms,jms),                       & 
@@ -3093,6 +3123,9 @@ SUBROUTINE horizontal_diffusion_2 ( rt_tendf, ru_tendf, rv_tendf, rw_tendf,    &
     IF ((n_scalar .ge. PARAM_FIRST_SCALAR) .and. (.not.config_flags%scalar_mix2_off)) THEN
 
       scalar_loop: do is = PARAM_FIRST_SCALAR, n_scalar
+
+! the MYNN TKE is not diffused here when its horizontal transport is given to the MYNN-EDMF by def_3
+        IF ( (km_opt .eq. 6) .and. (config_flags%bl_mynn_3dtke .gt. 0) .and. (is .eq. P_QKE_ADV) ) CYCLE scalar_loop
 
         CALL horizontal_diffusion_s( scalar_tendf(ims,kms,jms,is),     &
                                      config_flags,                     &
@@ -6078,7 +6111,8 @@ SUBROUTINE phy_bc ( config_flags,div,defor11,defor22,defor33,              &
    ENDIF
 
 !XZ
-   IF(config_flags%diff_opt .eq. 2 .and. config_flags%km_opt .eq. 5) THEN
+   IF( config_flags%diff_opt .eq. 2 .and. ( config_flags%km_opt .eq. 5 .or.    &
+      ( config_flags%km_opt .eq. 6 .and. config_flags%bl_mynn_3dtke .eq. 0 ) ) ) THEN
    CALL set_physical_bc2d( gamu, 't', config_flags,                    &
                                    ids, ide, jds, jde,                 &
                                    ims, ime, jms, jme,                 &
@@ -8481,6 +8515,946 @@ END SUBROUTINE phy_bc
 
 !=======================================================================
 !=======================================================================
+! km_opt=6 : 3D-TKE scheme that can be blended with the MYNN-EDMF
+!
+! Stand-alone mode (bl_pbl_physics=0, bl_mynn_3dtke=0):
+!   the scheme is the SMS-3DTKE scheme of km_opt=5. The routines
+!   tke_km_6, tke_rhs_6, tke_buoyancy_6, and tke_dissip_6 are copies of
+!   the km_opt=5 branches of tke_km, tke_rhs, tke_buoyancy, and tke_dissip.
+!   The remaining 3D-TKE routines (nonlocal_flux, free_atmos_length,
+!   meso_length_scale, vertical_diffusion_implicit) are shared with km_opt=5.
+!
+! Blended mode (bl_pbl_physics=5, bl_mynn_3dtke=1):
+!   the MYNN-EDMF is the only source of vertical tendencies and of TKE
+!   (qke). The dycore supplies the horizontal parts of the 3D-TKE:
+!     def_2   (out) horizontal deformation squared, such that the TKE
+!                   production is K_h*def_2 (s-2)
+!     def_3   (out) horizontal turbulent transport of TKE (m2 s-3)
+!     dku3d_h (in)  horizontal K for momentum, used for u, v, and w
+!     dku3d_e (in)  horizontal K for scalars and TKE
+!=======================================================================
+
+    SUBROUTINE tke_km_6( config_flags, xkmh, xkmv, xkhh, xkhv,      &
+                         tke, p8w, t8w, theta,                      &
+                         rdz, rdzw, dx, dy, msftx, msfty,           &
+                         hpbl, dlk, xkmv_meso,                      &
+                         defor11, defor22, defor12, zx, zy,         &
+                         ids, ide, jds, jde, kds, kde,              &
+                         ims, ime, jms, jme, kms, kme,              &
+                         its, ite, jts, jte, kts, kte               )
+
+! Purpose:     This routine calculates the exchange coefficients of the
+!              stand-alone 3D-TKE scheme used by km_opt=6. It is a copy
+!              of the km_opt=5 branch of tke_km.
+
+!-----------------------------------------------------------------------
+! Begin declarations.
+
+    IMPLICIT NONE
+
+    TYPE( grid_config_rec_type ), INTENT( IN )  &
+    :: config_flags
+
+    INTEGER, INTENT( IN )  &
+    :: ids, ide, jds, jde, kds, kde,  &
+       ims, ime, jms, jme, kms, kme,  &
+       its, ite, jts, jte, kts, kte
+
+    REAL, INTENT( IN )  &
+    :: dx, dy
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )  &
+    :: tke, p8w, t8w, theta, rdz, rdzw
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT )  &
+    :: xkmh, xkmv, xkhh, xkhv
+
+    REAL , DIMENSION( ims:ime, jms:jme), INTENT(IN   ) ::     msftx, &
+                                                              msfty
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )     &
+    :: zx, zy
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )     &
+    :: defor11, defor22, defor12
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT )  &
+    :: xkmv_meso
+
+    REAL, DIMENSION( ims:ime, jms:jme), INTENT( INOUT )            &
+    :: hpbl
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )     &
+    :: dlk
+!
+! Local variables.
+
+    REAL, DIMENSION( its:ite, kts:kte, jts:jte )  &
+    :: dthrdn
+
+    REAL  &
+    :: deltas, tmp, mlen_s, mlen_h, mlen_v, tmpdz,  &
+       thetasfc, thetatop, c_k
+
+    INTEGER  &
+    :: i_start, i_end, j_start, j_end, ktf, i, j, k
+
+    REAL, PARAMETER :: tke_seed_value = 1.e-06
+    REAL            :: tke_seed
+    REAL, PARAMETER :: epsilon = 1.e-10
+    REAL            :: pth1, delxy, pu1, xkmv_les, pr_inv_v_meso, pr_inv_v_les, pr
+    REAL            :: dxm, dym, tmpzx, tmpzy, alpha, def_limit, c_s, xkmh_t, xkhh_t
+    REAL            :: pr_inv_h
+    REAL, DIMENSION( its:ite , kts:kte , jts:jte )   ::  def2
+    REAL, DIMENSION( its:ite , kts:kte , jts:jte )   ::  xkmh_s, xkhh_s
+    REAL, PARAMETER :: xkmvo = 0.0, xkhvo = 0.0 !background diffusivity
+!
+! End declarations.
+!-----------------------------------------------------------------------
+
+    ktf     = MIN( kte, kde-1 )
+    i_start = its
+    i_end   = MIN( ite, ide-1 )
+    j_start = jts
+    j_end   = MIN( jte, jde-1 )
+
+    IF ( config_flags%open_xs .OR. config_flags%specified .OR. &
+         config_flags%nested) i_start = MAX( ids+1, its )
+    IF ( config_flags%open_xe .OR. config_flags%specified .OR. &
+         config_flags%nested) i_end   = MIN( ide-2, ite )
+    IF ( config_flags%open_ys .OR. config_flags%specified .OR. &
+         config_flags%nested) j_start = MAX( jds+1, jts )
+    IF ( config_flags%open_ye .OR. config_flags%specified .OR. &
+         config_flags%nested) j_end   = MIN( jde-2, jte)
+      IF ( config_flags%periodic_x ) i_start = its
+      IF ( config_flags%periodic_x ) i_end = MIN( ite, ide-1 )
+
+! in the absence of surface drag or a surface heat flux, there
+! is no way to generate tke without pre-existing tke.  Use
+! tke_seed if the drag and flux are off.
+
+    c_k = config_flags%c_k
+    tke_seed = 0.
+    IF (config_flags%isfflx .eq. 0) THEN
+      IF ((config_flags%diff_opt .eq. 2) .and. (config_flags%bl_pbl_physics .eq. 0)) THEN
+        IF( (config_flags%tke_drag_coefficient .lt. epsilon) .and.  &
+            (config_flags%tke_heat_flux .lt. epsilon)  )  THEN
+          tke_seed = tke_seed_value
+        ENDIF
+      ELSE
+        !tke_drag_coefficient and tke_heat_flux are irrelevant here
+        tke_seed = tke_seed_value
+      ENDIF
+    ENDIF
+
+    DO j = j_start, j_end
+    DO k = kts+1, ktf-1
+    DO i = i_start, i_end
+      tmpdz         = 1.0 / rdz(i,k+1,j) + 1.0 / rdz(i,k,j)
+      dthrdn(i,k,j) = ( theta(i,k+1,j) - theta(i,k-1,j) ) / tmpdz
+    END DO
+    END DO
+    END DO
+
+    k = kts
+    DO j = j_start, j_end
+    DO i = i_start, i_end
+      tmpdz         = 1.0 / rdzw(i,k+1,j) + 1.0 / rdzw(i,k,j)
+      thetasfc      = T8w(i,kts,j) / ( p8w(i,k,j) / p1000mb )**( R_d / Cp )
+      dthrdn(i,k,j) = ( theta(i,k+1,j) - thetasfc ) / tmpdz
+    END DO
+    END DO
+
+    k = ktf
+    DO j = j_start, j_end
+    DO i = i_start, i_end
+      tmpdz         = 1.0 / rdz(i,k,j) + 0.5 / rdzw(i,k,j)
+      thetatop      = T8w(i,kde,j) / ( p8w(i,kde,j) / p1000mb )**( R_d / Cp )
+      dthrdn(i,k,j) = ( thetatop - theta(i,k-1,j) ) / tmpdz
+    END DO
+    END DO
+
+!  smag_2d horizontal diffusivity
+    pr  = prandtl
+    c_s = config_flags%c_s
+
+    DO j = j_start, j_end
+    DO k = kts, ktf
+    DO i = i_start, i_end
+      def2(i,k,j) = 0.25*((defor11(i,k,j)-defor22(i,k,j))*(defor11(i,k,j)-defor22(i,k,j)))
+      tmp         = 0.25*(defor12(i  ,k,j)+defor12(i  ,k,j+1)+ &
+                          defor12(i+1,k,j)+defor12(i+1,k,j+1))
+      def2(i,k,j) = def2(i,k,j)+tmp*tmp
+    ENDDO
+    ENDDO
+    ENDDO
+
+    DO j = j_start, j_end
+    DO k = kts, ktf
+    DO i = i_start, i_end
+      mlen_h = sqrt(dx/msftx(i,j) * dy/msfty(i,j))
+      tmp    = sqrt(def2(i,k,j))
+      xkmh_s(i,k,j) = c_s*c_s*mlen_h*mlen_h*tmp
+      xkmh_s(i,k,j) = min(xkmh_s(i,k,j), 10.*mlen_h )
+      xkhh_s(i,k,j) = xkmh_s(i,k,j)/pr
+      IF(config_flags%diff_opt .EQ. 2)THEN
+        dxm=dx/msftx(i,j)
+        dym=dy/msfty(i,j)
+        tmpzx = (0.25*( abs(zx(i,k,j))+ abs(zx(i+1,k,j  )) + abs(zx(i,k+1,j))+ abs(zx(i+1,k+1,j  )))*rdzw(i,k,j)*dxm)
+        tmpzy = (0.25*( abs(zy(i,k,j))+ abs(zy(i  ,k,j+1)) + abs(zy(i,k+1,j))+ abs(zy(i  ,k+1,j+1)))*rdzw(i,k,j)*dym)
+        alpha = max(sqrt(tmpzx*tmpzx+tmpzy*tmpzy),1.0)
+        def_limit = max(10./mlen_h,1.e-3)
+        IF ( tmp .GT. def_limit ) THEN
+          xkmh_s(i,k,j)=xkmh_s(i,k,j)/(alpha*alpha)
+        ELSE
+          xkmh_s(i,k,j)=xkmh_s(i,k,j)/(alpha)
+        ENDIF
+        xkhh_s(i,k,j)=xkmh_s(i,k,j)/pr
+      ENDIF
+    ENDDO
+    ENDDO
+    ENDDO
+
+!! diffusivity based on TKE
+    DO j = j_start, j_end
+    DO k = kts, ktf
+    DO i = i_start, i_end
+      mlen_h = SQRT( dx/msftx(i,j) * dy/msfty(i,j) )  ! horizontal mixing length
+      tmp    = SQRT( MAX( tke(i,k,j), tke_seed ) )
+      deltas = 1.0 / rdzw(i,k,j)
+      mlen_v = deltas
+      IF ( dthrdn(i,k,j) .GT. 0.) THEN
+        mlen_s = 0.76 * tmp / ( ABS( g / theta(i,k,j) * dthrdn(i,k,j)))**0.5
+        mlen_v = MIN( mlen_v, mlen_s )
+      END IF
+! length scales multiplied by partial function for grid-size dependency
+      delxy = SQRT(dx/msftx(i,j)*dy/msfty(i,j))
+      pth1  = pthl(delxy,hpbl(i,j))
+      pu1   = pu  (delxy,hpbl(i,j))
+
+      xkmh_t           =  c_k * tmp * mlen_h
+      xkmv_meso(i,k,j) =  0.4 * tmp * dlk(i,k,j)      ! diffusivity using mesoscale length scale
+      xkmv_meso(i,k,j) =  xkmv_meso(i,k,j) + xkmvo
+      xkmv_les         =  c_k * tmp * mlen_v          ! diffusivity using LES length scale
+      xkmv(i,k,j)      =  ( 1.0 - pu1 ) * xkmv_les  +  pu1 * xkmv_meso(i,k,j)
+      xkmv(i,k,j)      =  MIN(xkmv(i,k,j), 1000.)
+
+      pr_inv_h         =  1./prandtl
+      pr_inv_v_les     =  1.0 + 2.0 * mlen_v / deltas
+      pr_inv_v_meso    =  1.0
+      xkhh_t           =  xkmh_t * pr_inv_h
+      xkhv(i,k,j)      =  xkmv(i,k,j) * (1.0-pth1) * pr_inv_v_les    &
+                       +  pth1 * (pr_inv_v_meso * xkmv(i,k,j) + xkhvo)
+      xkhv(i,k,j)      =  MIN(xkhv(i,k,j), 1000.)
+!  blending of horizontal K(deformation) and K(TKE)
+      xkmh(i,k,j) = pth1 * xkmh_s(i,k,j) + ( 1.0 - pth1 ) * xkmh_t
+      xkhh(i,k,j) = pth1 * xkhh_s(i,k,j) + ( 1.0 - pth1 ) * xkhh_t
+    ENDDO
+    ENDDO
+    ENDDO
+
+    END SUBROUTINE tke_km_6
+
+!=======================================================================
+!=======================================================================
+
+    SUBROUTINE mynn_3dtke_km( config_flags, xkmh, xkmv, xkhh, xkhv,  &
+                              dku3d_h, dku3d_e,                      &
+                              dx, dy, dt, mix_upper_bound,           &
+                              msftx, msfty,                          &
+                              ids, ide, jds, jde, kds, kde,          &
+                              ims, ime, jms, jme, kms, kme,          &
+                              its, ite, jts, jte, kts, kte           )
+
+! Purpose:     Blended mode of km_opt=6. The exchange coefficients used
+!              by the horizontal diffusion are the horizontal
+!              diffusivities computed by the MYNN-EDMF (dku3d_h for
+!              momentum, dku3d_e for scalars). The vertical diffusivities
+!              are not needed because the vertical mixing is done by the
+!              MYNN-EDMF.
+!
+!              As in smag2d_km, xkmv=xkmh is used for the horizontal
+!              diffusion of w. The coefficients are limited by the same
+!              explicit stability bound (mix_upper_bound) that is used
+!              for km_opt=2.
+
+!-----------------------------------------------------------------------
+! Begin declarations.
+
+    IMPLICIT NONE
+
+    TYPE( grid_config_rec_type ), INTENT( IN )  &
+    :: config_flags
+
+    INTEGER, INTENT( IN )  &
+    :: ids, ide, jds, jde, kds, kde,  &
+       ims, ime, jms, jme, kms, kme,  &
+       its, ite, jts, jte, kts, kte
+
+    REAL, INTENT( IN )  &
+    :: dx, dy, dt, mix_upper_bound
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )     &
+    :: dku3d_h, dku3d_e
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT )  &
+    :: xkmh, xkmv, xkhh, xkhv
+
+    REAL, DIMENSION( ims:ime, jms:jme ), INTENT( IN )  &
+    :: msftx, msfty
+
+! Local variables.
+
+    INTEGER  &
+    :: i_start, i_end, j_start, j_end, ktf, i, j, k
+
+    REAL  &
+    :: mlen_h, xkmax
+
+! End declarations.
+!-----------------------------------------------------------------------
+
+    ktf     = MIN( kte, kde-1 )
+    i_start = its
+    i_end   = MIN( ite, ide-1 )
+    j_start = jts
+    j_end   = MIN( jte, jde-1 )
+
+    IF ( config_flags%open_xs .OR. config_flags%specified .OR. &
+         config_flags%nested) i_start = MAX( ids+1, its )
+    IF ( config_flags%open_xe .OR. config_flags%specified .OR. &
+         config_flags%nested) i_end   = MIN( ide-2, ite )
+    IF ( config_flags%open_ys .OR. config_flags%specified .OR. &
+         config_flags%nested) j_start = MAX( jds+1, jts )
+    IF ( config_flags%open_ye .OR. config_flags%specified .OR. &
+         config_flags%nested) j_end   = MIN( jde-2, jte)
+      IF ( config_flags%periodic_x ) i_start = its
+      IF ( config_flags%periodic_x ) i_end = MIN( ite, ide-1 )
+
+    DO j = j_start, j_end
+    DO k = kts, ktf
+    DO i = i_start, i_end
+      mlen_h      = SQRT( dx/msftx(i,j) * dy/msfty(i,j) )
+      xkmax       = mix_upper_bound * mlen_h * mlen_h / dt
+      xkmh(i,k,j) = MIN( MAX( dku3d_h(i,k,j), 0.0 ), xkmax )
+      xkhh(i,k,j) = MIN( MAX( dku3d_e(i,k,j), 0.0 ), xkmax )
+      xkmv(i,k,j) = xkmh(i,k,j)
+      xkhv(i,k,j) = 0.0
+    END DO
+    END DO
+    END DO
+
+    END SUBROUTINE mynn_3dtke_km
+
+!=======================================================================
+!=======================================================================
+
+    SUBROUTINE mynn_qke_to_tke( tke, qke, config_flags,              &
+                                ids, ide, jds, jde, kds, kde,        &
+                                ims, ime, jms, jme, kms, kme,        &
+                                its, ite, jts, jte, kts, kte         )
+
+! Purpose:     Blended mode of km_opt=6. The TKE of the MYNN-EDMF
+!              (qke = 2*TKE) is copied to the dycore TKE array so that
+!              the TKE has the halos that are needed to compute the
+!              horizontal turbulent transport of TKE (def_3).
+
+!-----------------------------------------------------------------------
+! Begin declarations.
+
+    IMPLICIT NONE
+
+    TYPE( grid_config_rec_type ), INTENT( IN )  &
+    :: config_flags
+
+    INTEGER, INTENT( IN )  &
+    :: ids, ide, jds, jde, kds, kde,  &
+       ims, ime, jms, jme, kms, kme,  &
+       its, ite, jts, jte, kts, kte
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )     &
+    :: qke
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT )  &
+    :: tke
+
+! Local variables.
+
+    INTEGER  &
+    :: i_end, j_end, ktf, i, j, k
+
+! End declarations.
+!-----------------------------------------------------------------------
+
+    ktf   = MIN( kte, kde-1 )
+    i_end = MIN( ite, ide-1 )
+    j_end = MIN( jte, jde-1 )
+
+    DO j = jts, j_end
+    DO k = kts, ktf
+    DO i = its, i_end
+      tke(i,k,j) = 0.5 * MAX( qke(i,k,j), 0.0 )
+    END DO
+    END DO
+    END DO
+
+    END SUBROUTINE mynn_qke_to_tke
+
+!=======================================================================
+!=======================================================================
+
+    SUBROUTINE calc_def_2( def_2, config_flags,                      &
+                           defor11, defor22, defor12,                &
+                           ids, ide, jds, jde, kds, kde,             &
+                           ims, ime, jms, jme, kms, kme,             &
+                           its, ite, jts, jte, kts, kte              )
+
+! Purpose:     Blended mode of km_opt=6. This routine calculates the
+!              squared horizontal deformation at mass points that the
+!              MYNN-EDMF needs for the TKE production by horizontal
+!              deformation:
+!
+!              def_2 = 0.5*(defor11**2 + defor22**2) + defor12**2
+!
+!              These are the horizontal terms of the shear production
+!              in tke_shear, i.e. the production is K_h * def_2 (s-2).
+!              defor12 is averaged to mass points as the mean of squares.
+
+!-----------------------------------------------------------------------
+! Begin declarations.
+
+    IMPLICIT NONE
+
+    TYPE( grid_config_rec_type ), INTENT( IN )  &
+    :: config_flags
+
+    INTEGER, INTENT( IN )  &
+    :: ids, ide, jds, jde, kds, kde,  &
+       ims, ime, jms, jme, kms, kme,  &
+       its, ite, jts, jte, kts, kte
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )     &
+    :: defor11, defor22, defor12
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT )  &
+    :: def_2
+
+! Local variables.
+
+    INTEGER  &
+    :: i_start, i_end, j_start, j_end, ktf, i, j, k
+
+! End declarations.
+!-----------------------------------------------------------------------
+
+    ktf     = MIN( kte, kde-1 )
+    i_start = its
+    i_end   = MIN( ite, ide-1 )
+    j_start = jts
+    j_end   = MIN( jte, jde-1 )
+
+    IF ( config_flags%open_xs .OR. config_flags%specified .OR. &
+         config_flags%nested) i_start = MAX( ids+1, its )
+    IF ( config_flags%open_xe .OR. config_flags%specified .OR. &
+         config_flags%nested) i_end   = MIN( ide-2, ite )
+    IF ( config_flags%open_ys .OR. config_flags%specified .OR. &
+         config_flags%nested) j_start = MAX( jds+1, jts )
+    IF ( config_flags%open_ye .OR. config_flags%specified .OR. &
+         config_flags%nested) j_end   = MIN( jde-2, jte)
+      IF ( config_flags%periodic_x ) i_start = its
+      IF ( config_flags%periodic_x ) i_end = MIN( ite, ide-1 )
+
+    DO j = j_start, j_end
+    DO k = kts, ktf
+    DO i = i_start, i_end
+      def_2(i,k,j) = 0.5 * ( defor11(i,k,j)**2 + defor22(i,k,j)**2 )  &
+                   + 0.25 * ( defor12(i  ,k,j  )**2 + defor12(i  ,k,j+1)**2 +  &
+                              defor12(i+1,k,j  )**2 + defor12(i+1,k,j+1)**2 )
+    END DO
+    END DO
+    END DO
+
+    END SUBROUTINE calc_def_2
+
+!=======================================================================
+!=======================================================================
+
+    SUBROUTINE calc_def_3( def_3, config_flags, tke, mu, c1, c2,    &
+                           msftx, msfty, msfux, msfuy,              &
+                           msfvx, msfvy, xkhh, rdx, rdy,            &
+                           fnm, fnp, cf1, cf2, cf3,                 &
+                           zx, zy, rdz, rdzw, dnw, dn, rho,         &
+                           ids, ide, jds, jde, kds, kde,            &
+                           ims, ime, jms, jme, kms, kme,            &
+                           its, ite, jts, jte, kts, kte             )
+
+! Purpose:     Blended mode of km_opt=6. This routine calculates the
+!              3D TKE transport that the MYNN-EDMF needs as a TKE source
+!              (def_3, m2 s-3). The vertical transport is done by the
+!              MYNN-EDMF, so def_3 is the horizontal turbulent transport
+!              (including the terrain-following terms) of the MYNN TKE,
+!              diffusing with the scalar coefficient xkhh (= dku3d_e):
+!
+!              def_3 = div_h( xkhh grad_h(tke) )
+!
+!              This is the same operator that is used for the horizontal
+!              diffusion of scalars. The MYNN TKE (qke_adv) is not
+!              diffused again in horizontal_diffusion_2.
+
+!-----------------------------------------------------------------------
+! Begin declarations.
+
+    IMPLICIT NONE
+
+    TYPE( grid_config_rec_type ), INTENT( IN )  &
+    :: config_flags
+
+    INTEGER, INTENT( IN )  &
+    :: ids, ide, jds, jde, kds, kde,  &
+       ims, ime, jms, jme, kms, kme,  &
+       its, ite, jts, jte, kts, kte
+
+    REAL, INTENT( IN )  &
+    :: cf1, cf2, cf3, rdx, rdy
+
+    REAL, DIMENSION( kms:kme ), INTENT( IN )  &
+    :: fnm, fnp, dnw, dn, c1, c2
+
+    REAL, DIMENSION( ims:ime, jms:jme ), INTENT( IN )  &
+    :: msftx, msfty, msfux, msfuy, msfvx, msfvy, mu
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )  &
+    :: tke, xkhh, zx, zy, rdz, rdzw, rho
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT )  &
+    :: def_3
+
+! Local variables.
+
+    INTEGER  &
+    :: i_start, i_end, j_start, j_end, ktf, i, j, k
+
+! End declarations.
+!-----------------------------------------------------------------------
+
+    ktf     = MIN( kte, kde-1 )
+    i_start = its
+    i_end   = MIN( ite, ide-1 )
+    j_start = jts
+    j_end   = MIN( jte, jde-1 )
+
+    IF ( config_flags%open_xs .OR. config_flags%specified .OR. &
+         config_flags%nested) i_start = MAX( ids+1, its )
+    IF ( config_flags%open_xe .OR. config_flags%specified .OR. &
+         config_flags%nested) i_end   = MIN( ide-2, ite )
+    IF ( config_flags%open_ys .OR. config_flags%specified .OR. &
+         config_flags%nested) j_start = MAX( jds+1, jts )
+    IF ( config_flags%open_ye .OR. config_flags%specified .OR. &
+         config_flags%nested) j_end   = MIN( jde-2, jte)
+      IF ( config_flags%periodic_x ) i_start = its
+      IF ( config_flags%periodic_x ) i_end = MIN( ite, ide-1 )
+
+    DO j = jts, MIN( jte, jde-1 )
+    DO k = kts, ktf
+    DO i = its, MIN( ite, ide-1 )
+      def_3(i,k,j) = 0.0
+    END DO
+    END DO
+    END DO
+
+! the tendency is coupled with the dry air mass, c1*mu+c2
+    CALL horizontal_diffusion_s( def_3, config_flags, tke,          &
+                                 msftx, msfty, msfux, msfuy,        &
+                                 msfvx, msfvy, xkhh, rdx, rdy,      &
+                                 fnm, fnp, cf1, cf2, cf3,           &
+                                 zx, zy, rdz, rdzw, dnw, dn, rho,   &
+                                 .false.,                           &
+                                 ids, ide, jds, jde, kds, kde,      &
+                                 ims, ime, jms, jme, kms, kme,      &
+                                 its, ite, jts, jte, kts, kte       )
+
+    DO j = j_start, j_end
+    DO k = kts, ktf
+    DO i = i_start, i_end
+      def_3(i,k,j) = def_3(i,k,j) / ( c1(k)*mu(i,j) + c2(k) )
+    END DO
+    END DO
+    END DO
+
+    END SUBROUTINE calc_def_3
+
+!=======================================================================
+!=======================================================================
+! Stand-alone 3D-TKE scheme of km_opt=6: copies of the km_opt=5 branches
+! of tke_rhs, tke_buoyancy, and tke_dissip (tke_shear is shared).
+!=======================================================================
+
+    SUBROUTINE tke_rhs_6( tendency, BN2, config_flags,          &
+                          defor11, defor22, defor33,            &
+                          defor12, defor13, defor23,            &
+                          u, v, w, div, tke, mu, c1, c2,        &
+                          theta, p, p8w, t8w, z, fnm, fnp,      &
+                          cf1, cf2, cf3, msftx, msfty,          &
+                          xkmh, xkmv, xkhv,                     &
+                          rdx, rdy, dx, dy, dt, zx, zy,         &
+                          rdz, rdzw, dn, dnw,                   &
+                          hfx, qfx, qv, ust, rho,               &
+                          l_diss, nlflux, hpbl, dlk,            &
+                          ids, ide, jds, jde, kds, kde,         &
+                          ims, ime, jms, jme, kms, kme,         &
+                          its, ite, jts, jte, kts, kte          )
+
+!-----------------------------------------------------------------------
+! Begin declarations.
+
+    IMPLICIT NONE
+
+    TYPE( grid_config_rec_type ), INTENT( IN )  &
+    :: config_flags
+
+    INTEGER, INTENT( IN )  &
+    :: ids, ide, jds, jde, kds, kde,  &
+       ims, ime, jms, jme, kms, kme,  &
+       its, ite, jts, jte, kts, kte
+
+    REAL, INTENT( IN )  &
+    :: cf1, cf2, cf3, dt, rdx, rdy, dx, dy
+
+    REAL, DIMENSION( kms:kme ), INTENT( IN )  &
+    :: fnm, fnp, dnw, dn
+
+    REAL, DIMENSION( ims:ime, jms:jme ), INTENT( IN )  &
+    :: msftx, msfty
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT )  &
+    :: tendency
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )  &
+    :: defor11, defor22, defor33, defor12, defor13, defor23,  &
+       div, BN2, tke, xkmh, xkmv, xkhv, zx, zy, u, v, w, theta,  &
+       p, p8w, t8w, z, rdz, rdzw
+
+    REAL, DIMENSION( ims:ime, jms:jme ), INTENT( IN )  &
+    :: mu
+    REAL, DIMENSION( kms:kme)          , INTENT( IN )  &
+    :: c1, c2
+
+    REAL, DIMENSION ( ims:ime, jms:jme ), INTENT( IN )   &
+    :: hfx, ust, qfx
+    REAL, DIMENSION ( ims:ime, kms:kme, jms:jme ), INTENT ( IN ) &
+    :: qv, rho
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( OUT )  &
+    :: l_diss
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT ( IN ) &
+    :: nlflux, dlk
+
+    REAL, DIMENSION( ims:ime, jms:jme ), INTENT(INOUT) &
+    :: hpbl
+!
+! Local variables.
+
+    INTEGER  &
+    :: i, j, k, ktf, i_start, i_end, j_start, j_end
+
+! End declarations.
+!-----------------------------------------------------------------------
+
+    CALL tke_shear(    tendency, config_flags,                &
+                       defor11, defor22, defor33,             &
+                       defor12, defor13, defor23,             &
+                       u, v, w, tke, ust, mu,                 &
+                       c1, c2, fnm, fnp,                      &
+                       cf1, cf2, cf3, msftx, msfty,           &
+                       xkmh, xkmv,                            &
+                       rdx, rdy, zx, zy, rdz, rdzw, dnw, dn,  &
+                       ids, ide, jds, jde, kds, kde,          &
+                       ims, ime, jms, jme, kms, kme,          &
+                       its, ite, jts, jte, kts, kte           )
+
+    CALL tke_buoyancy_6( tendency, config_flags, mu,          &
+                       c1, c2,                                &
+                       xkhv, BN2, theta,                      &
+                       hfx, qfx, qv,  rho,                    &
+                       nlflux,                                &
+                       ids, ide, jds, jde, kds, kde,          &
+                       ims, ime, jms, jme, kms, kme,          &
+                       its, ite, jts, jte, kts, kte           )
+
+    CALL tke_dissip_6( config_flags,                          &
+                       tke, bn2,                              &
+                       dx, dy, rdzw,                          &
+                       msftx, msfty,                          &
+                       hpbl, dlk, l_diss,                     &
+                       ids, ide, jds, jde, kds, kde,          &
+                       ims, ime, jms, jme, kms, kme,          &
+                       its, ite, jts, jte, kts, kte           )
+
+! Set a lower limit on TKE.
+
+    ktf     = MIN( kte, kde-1 )
+    i_start = its
+    i_end   = MIN( ite, ide-1 )
+    j_start = jts
+    j_end   = MIN( jte, jde-1 )
+
+    IF ( config_flags%open_xs .or. config_flags%specified .or. &
+         config_flags%nested) i_start = MAX(ids+1,its)
+    IF ( config_flags%open_xe .or. config_flags%specified .or. &
+         config_flags%nested) i_end   = MIN(ide-2,ite)
+    IF ( config_flags%open_ys .or. config_flags%specified .or. &
+         config_flags%nested) j_start = MAX(jds+1,jts)
+    IF ( config_flags%open_ye .or. config_flags%specified .or. &
+         config_flags%nested) j_end   = MIN(jde-2,jte)
+      IF ( config_flags%periodic_x ) i_start = its
+      IF ( config_flags%periodic_x ) i_end = MIN( ite, ide-1 )
+
+    DO j = j_start, j_end
+    DO k = kts, ktf
+    DO i = i_start, i_end
+      tendency(i,k,j) = max( tendency(i,k,j), -(c1(k)*mu(i,j)+c2(k)) * max( 0.0 , tke(i,k,j) ) / dt )
+    END DO
+    END DO
+    END DO
+
+    END SUBROUTINE tke_rhs_6
+
+!=======================================================================
+!=======================================================================
+
+    SUBROUTINE tke_buoyancy_6( tendency, config_flags, mu,    &
+                               c1, c2,                        &
+                               xkhv, BN2, theta,              &
+                               hfx, qfx, qv,  rho,            &
+                               nlflux,                        &
+                               ids, ide, jds, jde, kds, kde,  &
+                               ims, ime, jms, jme, kms, kme,  &
+                               its, ite, jts, jte, kts, kte   )
+
+! Purpose:     This routine adds the production of TKE by buoyancy,
+!              including the prescribed nonlocal heat flux, to the TKE
+!              tendency of the stand-alone 3D-TKE scheme (km_opt=6).
+
+!-----------------------------------------------------------------------
+! Begin declarations.
+
+    IMPLICIT NONE
+
+    TYPE( grid_config_rec_type ), INTENT( IN )  &
+    :: config_flags
+
+    INTEGER, INTENT( IN )  &
+    :: ids, ide, jds, jde, kds, kde,  &
+       ims, ime, jms, jme, kms, kme,  &
+       its, ite, jts, jte, kts, kte
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT )  &
+    :: tendency
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )  &
+    :: xkhv, BN2, theta
+
+    REAL, DIMENSION( ims:ime, jms:jme ), INTENT( IN )  &
+    :: mu
+    REAL, DIMENSION( kms:kme)          , INTENT( IN )  &
+    :: c1, c2
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT ( IN ) &
+    :: qv, rho
+
+    REAL, DIMENSION(ims:ime, jms:jme ), INTENT ( IN ) :: hfx, qfx
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT ( IN ) &
+    :: nlflux
+!
+! Local variables.
+
+    INTEGER  &
+    :: i, j, k, ktf
+
+    INTEGER  &
+    :: i_start, i_end, j_start, j_end
+
+    REAL :: heat_flux, heat_flux0
+    REAL :: cpm
+
+! End declarations.
+!-----------------------------------------------------------------------
+
+    ktf     = MIN( kte, kde-1 )
+    i_start = its
+    i_end   = MIN( ite, ide-1 )
+    j_start = jts
+    j_end   = MIN( jte, jde-1 )
+
+    IF ( config_flags%open_xs .OR. config_flags%specified .OR. &
+         config_flags%nested ) i_start = MAX( ids+1, its )
+    IF ( config_flags%open_xe .OR. config_flags%specified .OR. &
+         config_flags%nested ) i_end   = MIN( ide-2, ite )
+    IF ( config_flags%open_ys .OR. config_flags%specified .OR. &
+         config_flags%nested ) j_start = MAX( jds+1, jts )
+    IF ( config_flags%open_ye .OR. config_flags%specified .OR. &
+         config_flags%nested ) j_end   = MIN( jde-2, jte )
+      IF ( config_flags%periodic_x ) i_start = its
+      IF ( config_flags%periodic_x ) i_end = MIN( ite, ide-1 )
+
+    DO j = j_start, j_end
+    DO k = kts+1, ktf
+    DO i = i_start, i_end
+      tendency(i,k,j) = tendency(i,k,j) - (c1(k)*mu(i,j)+c2(k)) * (xkhv(i,k,j) * BN2(i,k,j)   &
+                      - 0.5*(nlflux(i,k+1,j)+nlflux(i,k,j))*g/theta(i,k,j))
+    END DO
+    END DO
+    END DO
+
+! The buoyancy flux at the surface is the average of the surface heat
+! flux and the flux at the first w level.
+
+  hflux: SELECT CASE( config_flags%isfflx )
+  CASE (0,2) ! with fixed surface heat flux given in the namelist
+
+   heat_flux0 = config_flags%tke_heat_flux  ! constant heat flux value
+                                            ! set in namelist.input
+   K=KTS
+   DO j = j_start, j_end
+   DO i = i_start, i_end
+      heat_flux = heat_flux0
+      tendency(i,k,j)= tendency(i,k,j) - &
+                    (c1(k)*mu(i,j)+c2(k))*((xkhv(i,k,j)*BN2(i,k,j))- (g/theta(i,k,j))*heat_flux)/2.
+   ENDDO
+   ENDDO
+
+  CASE (1) ! use surface heat flux computed from surface routine
+
+   K=KTS
+   DO j = j_start, j_end
+   DO i = i_start, i_end
+      cpm = cp * (1. + 0.8*qv(i,k,j))
+      heat_flux = (hfx(i,j)/cpm)/rho(i,k,j)
+      tendency(i,k,j)= tendency(i,k,j) - &
+                 (c1(k)*mu(i,j)+c2(k))*((xkhv(i,k,j)*BN2(i,k,j))- (g/theta(i,k,j))*heat_flux)/2.
+   ENDDO
+   ENDDO
+
+  CASE DEFAULT
+    CALL wrf_error_fatal( 'isfflx value invalid for diff_opt=2' )
+  END SELECT hflux
+
+    END SUBROUTINE tke_buoyancy_6
+
+!=======================================================================
+!=======================================================================
+
+    SUBROUTINE tke_dissip_6( config_flags,                    &
+                             tke, bn2,                        &
+                             dx, dy, rdzw,                    &
+                             msftx, msfty,                    &
+                             hpbl, dlk, l_diss,               &
+                             ids, ide, jds, jde, kds, kde,    &
+                             ims, ime, jms, jme, kms, kme,    &
+                             its, ite, jts, jte, kts, kte     )
+
+! Purpose:     This routine calculates the dissipation length scale of
+!              the stand-alone 3D-TKE scheme (km_opt=6). The dissipation
+!              itself is applied implicitly in vertical_diffusion_implicit.
+
+!-----------------------------------------------------------------------
+! Begin declarations.
+
+    IMPLICIT NONE
+
+    TYPE( grid_config_rec_type ), INTENT( IN )  &
+    :: config_flags
+
+    INTEGER, INTENT( IN )  &
+    ::  ids, ide, jds, jde, kds, kde,  &
+        ims, ime, jms, jme, kms, kme,  &
+        its, ite, jts, jte, kts, kte
+
+    REAL, INTENT( IN )  &
+    :: dx, dy
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )  &
+    :: tke, bn2, rdzw
+
+    REAL, DIMENSION( ims:ime, jms:jme ), INTENT( IN )  &
+    :: msftx, msfty
+
+    REAL, DIMENSION( ims:ime, jms:jme ), INTENT(INOUT) &
+    :: hpbl
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT(IN)  &
+    :: dlk
+
+    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT(OUT) &
+    :: l_diss
+!
+! Local variables.
+
+    REAL, DIMENSION( its:ite, kts:kte, jts:jte )  &
+    :: l_scale
+
+    INTEGER  &
+    :: i, j, k, ktf, i_start, i_end, j_start, j_end
+
+    REAL  &
+    :: deltas, coefc, ce1, ce2, c_k, delxy, coefc_m, pu1
+!
+! End declarations.
+!-----------------------------------------------------------------------
+
+    c_k = config_flags%c_k
+    ce1 = ( c_k / 0.10 ) * 0.19
+    ce2 = max( 0.0 , 0.93 - ce1 )
+
+    ktf     = MIN( kte, kde-1 )
+    i_start = its
+    i_end   = MIN(ite,ide-1)
+    j_start = jts
+    j_end   = MIN(jte,jde-1)
+
+    IF ( config_flags%open_xs .OR. config_flags%specified .OR. &
+         config_flags%nested) i_start = MAX( ids+1, its )
+    IF ( config_flags%open_xe .OR. config_flags%specified .OR. &
+         config_flags%nested) i_end   = MIN( ide-2, ite )
+    IF ( config_flags%open_ys .OR. config_flags%specified .OR. &
+         config_flags%nested) j_start = MAX( jds+1, jts )
+    IF ( config_flags%open_ye .OR. config_flags%specified .OR. &
+         config_flags%nested) j_end   = MIN( jde-2, jte )
+      IF ( config_flags%periodic_x ) i_start = its
+      IF ( config_flags%periodic_x ) i_end = MIN( ite, ide-1 )
+
+      CALL calc_l_scale( config_flags, tke, BN2, l_scale,      &
+                         i_start, i_end, ktf, j_start, j_end,  &
+                         dx, dy, rdzw, msftx, msfty,           &
+                         ids, ide, jds, jde, kds, kde,         &
+                         ims, ime, jms, jme, kms, kme,         &
+                         its, ite, jts, jte, kts, kte          )
+
+      DO j = j_start, j_end
+      DO k = kts, ktf
+      DO i = i_start, i_end
+        deltas  = ( dx/msftx(i,j) * dy/msfty(i,j) / rdzw(i,k,j) )**0.33333333
+
+! Apply Deardorff's (1980) "wall effect" at the bottom of the domain.
+! For LES with fine grid, no need for this wall effect!
+        IF ( k .eq. kts .or. k .eq. ktf ) then
+          coefc = 3.9
+        ELSE
+          coefc = ce1 + ce2 * l_scale(i,k,j) / deltas
+        END IF
+
+        delxy = SQRT(dx/msftx(i,j)*dy/msfty(i,j))
+        pu1 = pu(delxy,hpbl(i,j))
+        coefc_m = 0.3
+        l_diss(i,k,j) = (1.0-pu1)*l_scale(i,k,j)/coefc + pu1*dlk(i,k,j)/coefc_m
+      END DO
+      END DO
+      END DO
+
+    END SUBROUTINE tke_dissip_6
+
     END MODULE module_diffusion_em
 
 !=======================================================================
