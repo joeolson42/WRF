@@ -668,14 +668,6 @@ BENCH_START(calc_tke_tim)
                                  grid%i_start(ij), grid%i_end(ij),                      &
                                  grid%j_start(ij), grid%j_end(ij),                      &
                                  k_start    , k_end                          )
-
-           CALL set_physical_bc3d( grid%tke_2 , 'p', config_flags,                      &
-                                   ids, ide, jds, jde, kds, kde,                        &
-                                   ims, ime, jms, jme, kms, kme,                        &
-                                   ips, ipe, jps, jpe, kps, kpe,                        &
-                                   grid%i_start(ij), grid%i_end(ij),                    &
-                                   grid%j_start(ij), grid%j_end(ij),                    &
-                                   k_start    , k_end                  )
          ENDIF
          ENDDO
        !$OMP END PARALLEL DO

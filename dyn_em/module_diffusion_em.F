@@ -1325,7 +1325,7 @@
             CALL mynn_3dtke_km( config_flags, xkmh, xkmv,               &
                                xkhh, xkhv, dku3d_h, dku3d_e,            &
                                dx, dy, dt, mix_upper_bound,             &
-                               msftx, msfty,                            &
+                               msftx, msfty, zx, zy, rdzw,              &
                                ids, ide, jds, jde, kds, kde,            &
                                ims, ime, jms, jme, kms, kme,            &
                                its, ite, jts, jte, kts, kte             )
@@ -6129,6 +6129,16 @@ SUBROUTINE phy_bc ( config_flags,div,defor11,defor22,defor33,              &
                                 ips, ipe, jps, jpe, kps, kpe,          &
                                 its, ite, jts, jte, kts, kte           )
    ENDIF
+
+! km_opt=6 blended with the MYNN-EDMF: tke was set from the MYNN qke (mynn_qke_to_tke)
+   IF( config_flags%diff_opt .eq. 2 .and. config_flags%km_opt .eq. 6 .and.     &
+       config_flags%bl_mynn_3dtke .gt. 0 ) THEN
+   CALL set_physical_bc3d( tke, 'p', config_flags,                     &
+                                ids, ide, jds, jde, kds, kde,          &
+                                ims, ime, jms, jme, kms, kme,          &
+                                ips, ipe, jps, jpe, kps, kpe,          &
+                                its, ite, jts, jte, kts, kte           )
+   ENDIF
 !
 END SUBROUTINE phy_bc
 
@@ -8761,7 +8771,7 @@ END SUBROUTINE phy_bc
     SUBROUTINE mynn_3dtke_km( config_flags, xkmh, xkmv, xkhh, xkhv,  &
                               dku3d_h, dku3d_e,                      &
                               dx, dy, dt, mix_upper_bound,           &
-                              msftx, msfty,                          &
+                              msftx, msfty, zx, zy, rdzw,            &
                               ids, ide, jds, jde, kds, kde,          &
                               ims, ime, jms, jme, kms, kme,          &
                               its, ite, jts, jte, kts, kte           )
@@ -8777,6 +8787,15 @@ END SUBROUTINE phy_bc
 !              diffusion of w. The coefficients are limited by the same
 !              explicit stability bound (mix_upper_bound) that is used
 !              for km_opt=2.
+!
+!              With diff_opt=2, the horizontal diffusion along constant
+!              height surfaces has terrain-following correction terms that
+!              act like a vertical diffusion with K*(slope/dz)**2, so the
+!              stability bound is divided by alpha**2, where alpha is the
+!              same slope factor (slope*dx/dz) that smag2d_km and tke_km
+!              use to reduce K over steep terrain. Without it, the MYNN
+!              horizontal K (~0.1*dx*sqrt(tke)) is unstable over terrain
+!              at mesoscale grid spacings.
 
 !-----------------------------------------------------------------------
 ! Begin declarations.
@@ -8795,7 +8814,7 @@ END SUBROUTINE phy_bc
     :: dx, dy, dt, mix_upper_bound
 
     REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( IN )     &
-    :: dku3d_h, dku3d_e
+    :: dku3d_h, dku3d_e, zx, zy, rdzw
 
     REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT )  &
     :: xkmh, xkmv, xkhh, xkhv
@@ -8809,7 +8828,7 @@ END SUBROUTINE phy_bc
     :: i_start, i_end, j_start, j_end, ktf, i, j, k
 
     REAL  &
-    :: mlen_h, xkmax
+    :: dxm, dym, tmpzx, tmpzy, alpha, xkmax
 
 ! End declarations.
 !-----------------------------------------------------------------------
@@ -8834,8 +8853,15 @@ END SUBROUTINE phy_bc
     DO j = j_start, j_end
     DO k = kts, ktf
     DO i = i_start, i_end
-      mlen_h      = SQRT( dx/msftx(i,j) * dy/msfty(i,j) )
-      xkmax       = mix_upper_bound * mlen_h * mlen_h / dt
+      dxm   = dx/msftx(i,j)
+      dym   = dy/msfty(i,j)
+      xkmax = mix_upper_bound * dxm * dym / dt
+      IF ( config_flags%diff_opt .EQ. 2 ) THEN
+        tmpzx = 0.25*( ABS(zx(i,k,j)) + ABS(zx(i+1,k,j)) + ABS(zx(i,k+1,j)) + ABS(zx(i+1,k+1,j)) )*rdzw(i,k,j)*dxm
+        tmpzy = 0.25*( ABS(zy(i,k,j)) + ABS(zy(i,k,j+1)) + ABS(zy(i,k+1,j)) + ABS(zy(i,k+1,j+1)) )*rdzw(i,k,j)*dym
+        alpha = MAX( SQRT( tmpzx*tmpzx + tmpzy*tmpzy ), 1.0 )
+        xkmax = xkmax / ( alpha*alpha )
+      ENDIF
       xkmh(i,k,j) = MIN( MAX( dku3d_h(i,k,j), 0.0 ), xkmax )
       xkhh(i,k,j) = MIN( MAX( dku3d_e(i,k,j), 0.0 ), xkmax )
       xkmv(i,k,j) = xkmh(i,k,j)
