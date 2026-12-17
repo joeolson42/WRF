@@ -5,11 +5,58 @@
 
     USE module_bc, only: set_physical_bc3d, set_physical_bc2d ! XZ
     USE module_state_description, only: p_m23, p_m13, p_m22, p_m33, p_r23, p_r13, p_r12, p_m12, p_m11, &
-                                        P_QNS, P_QNR, P_QNG, P_QT, P_QNH, P_QVOLG ! XZ
+                                        P_QNS, P_QNR, P_QNG, P_QT, P_QNH, P_QVOLG, P_QKE_ADV ! XZ
     USE module_big_step_utilities_em, only: grid_config_rec_type, param_first_scalar, p_qv, p_qi, p_qc
     USE module_model_constants
+    USE module_3dtke, ONLY: sms_horizontal_k, pthl, mynn_horizontal_k, mynn_tke, horizontal_deformation_sq
+
+    PRIVATE :: diffusion_bounds, tke_slope_factor
 
     CONTAINS
+
+    PURE LOGICAL FUNCTION use_sms_3dtke(config_flags)
+      IMPLICIT NONE
+      TYPE(grid_config_rec_type), INTENT(IN) :: config_flags
+      use_sms_3dtke = config_flags%km_opt == 5 .OR. &
+                     (config_flags%km_opt == 6 .AND. config_flags%bl_mynn_3dtke == 0)
+    END FUNCTION use_sms_3dtke
+
+    PURE LOGICAL FUNCTION use_mynn_3dtke(config_flags)
+      IMPLICIT NONE
+      TYPE(grid_config_rec_type), INTENT(IN) :: config_flags
+      use_mynn_3dtke = config_flags%km_opt == 6 .AND. config_flags%bl_mynn_3dtke > 0
+    END FUNCTION use_mynn_3dtke
+
+    SUBROUTINE diffusion_bounds(config_flags, ids, ide, jds, jde, its, ite, jts, jte, &
+                                i_start, i_end, j_start, j_end)
+      IMPLICIT NONE
+      TYPE(grid_config_rec_type), INTENT(IN) :: config_flags
+      INTEGER, INTENT(IN) :: ids, ide, jds, jde, its, ite, jts, jte
+      INTEGER, INTENT(OUT) :: i_start, i_end, j_start, j_end
+      LOGICAL :: specified
+
+      specified = config_flags%specified .OR. config_flags%nested
+      i_start = its
+      i_end = MIN(ite, ide-1)
+      j_start = jts
+      j_end = MIN(jte, jde-1)
+      IF (.NOT. config_flags%periodic_x) THEN
+        IF (config_flags%open_xs .OR. specified) i_start = MAX(ids+1, its)
+        IF (config_flags%open_xe .OR. specified) i_end = MIN(ide-2, ite)
+      END IF
+      IF (config_flags%open_ys .OR. specified) j_start = MAX(jds+1, jts)
+      IF (config_flags%open_ye .OR. specified) j_end = MIN(jde-2, jte)
+    END SUBROUTINE diffusion_bounds
+
+    ! Average absolute slopes from the staggered faces above and below the mass point.
+    PURE REAL FUNCTION tke_slope_factor(zx, zy, rdzw, dxm, dym) RESULT(alpha)
+      IMPLICIT NONE
+      REAL, INTENT(IN) :: zx(:,:), zy(:,:), rdzw, dxm, dym
+      REAL :: sx, sy
+      sx = 0.25*(ABS(zx(1,1))+ABS(zx(2,1))+ABS(zx(1,2))+ABS(zx(2,2)))*rdzw*dxm
+      sy = 0.25*(ABS(zy(1,1))+ABS(zy(1,2))+ABS(zy(2,1))+ABS(zy(2,2)))*rdzw*dym
+      alpha = MAX(SQRT(sx*sx + sy*sy), 1.0)
+    END FUNCTION tke_slope_factor
 
 !=======================================================================
 !=======================================================================
@@ -1205,6 +1252,7 @@
                                 msftx, msfty,                            &
                                 zx, zy,                                  &
                                 hpbl,dlk,xkmv_meso,                      & !XZ
+                                dku3d_h, dku3d_e, qke, def_2,            & ! km_opt=6
                                 ids, ide, jds, jde, kds, kde,            &
                                 ims, ime, jms, jme, kms, kme,            &
                                 its, ite, jts, jte, kts, kte             )
@@ -1270,6 +1318,11 @@
 
     REAL, DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT( INOUT ) & 
     :: xkmv_meso
+
+! Registry fields can be single-element placeholders outside their packages.
+    REAL, DIMENSION(ims:,kms:,jms:), INTENT(IN) :: dku3d_h, dku3d_e, qke
+    REAL, DIMENSION(ims:,kms:,jms:), INTENT(INOUT) :: def_2
+    REAL :: dxm, dym, alpha, mean_d12_sq
 !
  
 ! Local variables.
@@ -1304,7 +1357,29 @@
                                ids, ide, jds, jde, kds, kde,            &
                                ims, ime, jms, jme, kms, kme,            &
                                its, ite, jts, jte, kts, kte             )
-      CASE (2, 5) !XZ
+      CASE (2, 5, 6)
+        IF (use_mynn_3dtke(config_flags)) THEN
+! Fill the complete tile before exchanging TKE halos, including specified boundaries.
+          tke(its:i_end,kts:ktf,jts:j_end) = mynn_tke(qke(its:i_end,kts:ktf,jts:j_end))
+          CALL diffusion_bounds(config_flags, ids, ide, jds, jde, its, ite, jts, jte, &
+                                i_start, i_end, j_start, j_end)
+          DO j = j_start, j_end
+          DO k = kts, ktf
+          DO i = i_start, i_end
+            dxm = dx/msftx(i,j)
+            dym = dy/msfty(i,j)
+            alpha = tke_slope_factor(zx(i:i+1,k:k+1,j), zy(i,k:k+1,j:j+1), rdzw(i,k,j), dxm, dym)
+            CALL mynn_horizontal_k(dku3d_h(i,k,j), dku3d_e(i,k,j), dxm, dym, alpha, dt, &
+                                   mix_upper_bound, xkmh(i,k,j), xkhh(i,k,j))
+            xkmv(i,k,j) = xkmh(i,k,j)  ! Horizontal diffusion of w
+            xkhv(i,k,j) = 0.0
+            mean_d12_sq = 0.25 * (defor12(i,k,j)**2 + defor12(i,k,j+1)**2 + &
+                                  defor12(i+1,k,j)**2 + defor12(i+1,k,j+1)**2)
+            def_2(i,k,j) = horizontal_deformation_sq(defor11(i,k,j), defor22(i,k,j), mean_d12_sq)
+          END DO
+          END DO
+          END DO
+        ELSE
             CALL tke_km(       config_flags, xkmh, xkmv,                &
                                xkhh, xkhv, BN2, tke, p8w, t8w, theta,   &
                                rdz, rdzw, dx, dy, dt, isotropic,        &
@@ -1314,6 +1389,7 @@
                                ids, ide, jds, jde, kds, kde,            &
                                ims, ime, jms, jme, kms, kme,            &
                                its, ite, jts, jte, kts, kte             )
+        ENDIF
       CASE (3)
             CALL smag_km(      config_flags, xkmh, xkmv,                &
                                xkhh, xkhv, BN2, div,                    &
@@ -2129,31 +2205,16 @@ END SUBROUTINE smag2d_km
     REAL            :: tke_seed
     REAL, PARAMETER :: epsilon = 1.e-10
 !XZ
-    REAL            :: pth1, delxy, pu1, xkmv_les, pr_inv_v_meso, pr_inv_v_les, pr 
-    REAL            :: dxm, dym, tmpzx, tmpzy, alpha, def_limit, c_s, xkmh_t, xkhh_t 
-    REAL, DIMENSION( its:ite , kts:kte , jts:jte )   ::  def2
-    REAL, DIMENSION( its:ite , kts:kte , jts:jte )   ::  xkmh_s, xkhh_s
+    REAL            :: pth1, pu1, xkmv_les, pr_inv_v_meso, pr_inv_v_les
+    REAL            :: alpha, d12
     REAL, PARAMETER :: xkmvo = 0.0, xkhvo = 0.0 !background diffusivity
 !
 ! End declarations.
 !-----------------------------------------------------------------------
 
     ktf     = MIN( kte, kde-1 )
-    i_start = its
-    i_end   = MIN( ite, ide-1 )
-    j_start = jts
-    j_end   = MIN( jte, jde-1 )
-
-    IF ( config_flags%open_xs .OR. config_flags%specified .OR. &
-         config_flags%nested) i_start = MAX( ids+1, its )
-    IF ( config_flags%open_xe .OR. config_flags%specified .OR. &
-         config_flags%nested) i_end   = MIN( ide-2, ite )
-    IF ( config_flags%open_ys .OR. config_flags%specified .OR. &
-         config_flags%nested) j_start = MAX( jds+1, jts )
-    IF ( config_flags%open_ye .OR. config_flags%specified .OR. &
-         config_flags%nested) j_end   = MIN( jde-2, jte)
-      IF ( config_flags%periodic_x ) i_start = its
-      IF ( config_flags%periodic_x ) i_end = MIN( ite, ide-1 )
+    CALL diffusion_bounds(config_flags, ids, ide, jds, jde, its, ite, jts, jte, &
+                          i_start, i_end, j_start, j_end)
 
 ! in the absence of surface drag or a surface heat flux, there
 ! is no way to generate tke without pre-existing tke.  Use
@@ -2250,50 +2311,7 @@ END SUBROUTINE smag2d_km
     END IF
 
 !!!XZ
-    IF(config_flags%km_opt .eq.5 ) THEN  ! 3DTKE diffusivity
- 
-!  smag_2d horizontal diffusivity 
-       pr=prandtl
-       c_s = config_flags%c_s
- 
-       DO j=j_start,j_end
-       DO k=kts,ktf
-       DO i=i_start,i_end
-             def2(i,k,j) = 0.25*((defor11(i,k,j)-defor22(i,k,j))*(defor11(i,k,j)-defor22(i,k,j)))
-                     tmp = 0.25*(defor12(i  ,k,j)+defor12(i  ,k,j+1)+ &
-                                 defor12(i+1,k,j)+defor12(i+1,k,j+1))
-              def2(i,k,j)= def2(i,k,j)+tmp*tmp
-       ENDDO
-       ENDDO
-       ENDDO
-
-       DO j = j_start, j_end
-       DO k = kts, ktf
-       DO i = i_start, i_end
-          mlen_h = sqrt(dx/msftx(i,j) * dy/msfty(i,j))
-          tmp    = sqrt(def2(i,k,j))
-          xkmh_s(i,k,j) = c_s*c_s*mlen_h*mlen_h*tmp
-          xkmh_s(i,k,j) = min(xkmh_s(i,k,j), 10.*mlen_h )
-          xkhh_s(i,k,j) = xkmh_s(i,k,j)/pr
-          IF(config_flags%diff_opt .EQ. 2)THEN
-            dxm=dx/msftx(i,j)
-            dym=dy/msfty(i,j)
-            tmpzx = (0.25*( abs(zx(i,k,j))+ abs(zx(i+1,k,j  )) + abs(zx(i,k+1,j))+ abs(zx(i+1,k+1,j  )))*rdzw(i,k,j)*dxm)
-            tmpzy = (0.25*( abs(zy(i,k,j))+ abs(zy(i  ,k,j+1)) + abs(zy(i,k+1,j))+ abs(zy(i  ,k+1,j+1)))*rdzw(i,k,j)*dym)
-            alpha = max(sqrt(tmpzx*tmpzx+tmpzy*tmpzy),1.0)
-            def_limit = max(10./mlen_h,1.e-3)
-            IF ( tmp .GT. def_limit ) THEN
-              xkmh_s(i,k,j)=xkmh_s(i,k,j)/(alpha*alpha)
-            ELSE
-              xkmh_s(i,k,j)=xkmh_s(i,k,j)/(alpha)
-            ENDIF
-              xkhh_s(i,k,j)=xkmh_s(i,k,j)/pr
-          ENDIF
-       ENDDO
-       ENDDO
-       ENDDO
-
-!! difusivity based on TKE
+    IF (use_sms_3dtke(config_flags)) THEN
        DO j = j_start, j_end
        DO k = kts, ktf
        DO i = i_start, i_end
@@ -2306,27 +2324,28 @@ END SUBROUTINE smag2d_km
               mlen_v = MIN( mlen_v, mlen_s )
           END IF
 ! length scales multiplied by partial function for grid-size dependency
-              delxy = SQRT(dx/msftx(i,j)*dy/msfty(i,j))
-              pth1= pthl(delxy,hpbl(i,j))
-              pu1 = pu  (delxy,hpbl(i,j))
+              pth1= pthl(mlen_h,hpbl(i,j))
+              pu1 = pu  (mlen_h,hpbl(i,j))
               
-              xkmh_t           =  c_k * tmp * mlen_h
+              d12 = 0.25*(defor12(i,k,j)+defor12(i,k,j+1)+defor12(i+1,k,j)+defor12(i+1,k,j+1))
+              alpha = 1.0
+              IF (config_flags%diff_opt == 2) THEN
+                alpha = tke_slope_factor(zx(i:i+1,k:k+1,j), zy(i,k:k+1,j:j+1), rdzw(i,k,j), &
+                                         dx/msftx(i,j), dy/msfty(i,j))
+              END IF
+              CALL sms_horizontal_k(defor11(i,k,j), defor22(i,k,j), d12, mlen_h, alpha, tmp, &
+                                    config_flags%c_s, c_k, prandtl, pth1, xkmh(i,k,j), xkhh(i,k,j))
               xkmv_meso(i,k,j) =  0.4 * tmp * dlk(i,k,j)      ! diffusivity using mesoscale length scale
               xkmv_meso(i,k,j) =  xkmv_meso(i,k,j) + xkmvo
               xkmv_les         =  c_k * tmp * mlen_v          ! diffusivity using LES length scale
               xkmv(i,k,j)      =  ( 1.0 - pu1 ) * xkmv_les  +  pu1 * xkmv_meso(i,k,j)
               xkmv(i,k,j)      =  MIN(xkmv(i,k,j), 1000.)  
  
-              pr_inv_h         =  1./prandtl
               pr_inv_v_les     =  1.0 + 2.0 * mlen_v / deltas
               pr_inv_v_meso    =  1.0
-              xkhh_t           =  xkmh_t * pr_inv_h
               xkhv(i,k,j)      =  xkmv(i,k,j) * (1.0-pth1) * pr_inv_v_les    &
                                +  pth1 * (pr_inv_v_meso * xkmv(i,k,j) + xkhvo)
               xkhv(i,k,j)      =  MIN(xkhv(i,k,j), 1000.)
-!  blending of horizontal K(deformation) and K(TKE)
-              xkmh(i,k,j) = pth1 * xkmh_s(i,k,j) + ( 1.0 - pth1 ) * xkmh_t
-              xkhh(i,k,j) = pth1 * xkhh_s(i,k,j) + ( 1.0 - pth1 ) * xkhh_t
        ENDDO
        ENDDO
        ENDDO
@@ -2862,7 +2881,7 @@ END SUBROUTINE smag2d_km
 !=======================================================================
 
 SUBROUTINE horizontal_diffusion_2 ( rt_tendf, ru_tendf, rv_tendf, rw_tendf,    &
-                                    tke_tendf,                                 &
+                                    tke_tendf, def_3, mu, c1, c2,              &
                                     moist_tendf, n_moist,                      &
                                     chem_tendf, n_chem,                        &
                                     scalar_tendf, n_scalar,                    &
@@ -2893,6 +2912,10 @@ SUBROUTINE horizontal_diffusion_2 ( rt_tendf, ru_tendf, rv_tendf, rw_tendf,    &
                                             its, ite, jts, jte, kts, kte
 
    INTEGER ,        INTENT(IN   ) ::        n_moist,n_chem,n_scalar,n_tracer,km_opt
+
+   REAL, DIMENSION(ims:,kms:,jms:), INTENT(INOUT) :: def_3
+   REAL, DIMENSION(ims:ime,jms:jme), INTENT(IN) :: mu
+   REAL, DIMENSION(kms:kme), INTENT(IN) :: c1, c2
 
    REAL ,           INTENT(IN   ) ::        cf1, cf2, cf3
 
@@ -2966,7 +2989,8 @@ SUBROUTINE horizontal_diffusion_2 ( rt_tendf, ru_tendf, rv_tendf, rw_tendf,    &
 
 ! LOCAL VARS
 
-   INTEGER :: im, ic, is
+   INTEGER :: im, ic, is, i, j, k, ktf, i_start, i_end, j_start, j_end
+   LOGICAL :: mynn_transport
 
 !  REAL , DIMENSION(its-1:ite+1, kts:kte, jts-1:jte+1)       ::     xkhh
 
@@ -3017,19 +3041,25 @@ SUBROUTINE horizontal_diffusion_2 ( rt_tendf, ru_tendf, rv_tendf, rw_tendf,    &
                                    ims, ime, jms, jme, kms, kme,           &
                                    its, ite, jts, jte, kts, kte           )
 
-    IF ( ((km_opt .eq. 2) .and. (.not.config_flags%tke_mix2_off))          & !XZ
-        .or. (km_opt .eq. 5) )                                             & !XZ
-    CALL horizontal_diffusion_s  ( tke_tendf(ims,kms,jms),                 &
-                                   config_flags,                           &
-                                   tke(ims,kms,jms),                       & 
-                                   msftx, msfty, msfux, msfuy,             &
-                                   msfvx, msfvy, xkmh, rdx, rdy,           &
-                                   fnm, fnp, cf1, cf2, cf3,                &
-                                   zx, zy, rdz, rdzw, dnw, dn, rho,        &
-                                   .true.,                                 &
-                                   ids, ide, jds, jde, kds, kde,           &
-                                   ims, ime, jms, jme, kms, kme,           &
-                                   its, ite, jts, jte, kts, kte           )
+! Apply the same flux divergence once. SMS adds 2*Km transport to the
+! coupled tendency; MYNN needs Kh transport per unit mass on the next step.
+    mynn_transport = use_mynn_3dtke(config_flags)
+    IF (mynn_transport) THEN
+      ktf = MIN(kte, kde-1)
+      def_3(its:MIN(ite,ide-1),kts:ktf,jts:MIN(jte,jde-1)) = 0.0
+      CALL diffuse_tke(def_3, xkhh, .FALSE.)
+      CALL diffusion_bounds(config_flags, ids, ide, jds, jde, its, ite, jts, jte, &
+                            i_start, i_end, j_start, j_end)
+      DO j = j_start, j_end
+      DO k = kts, ktf
+      DO i = i_start, i_end
+        def_3(i,k,j) = def_3(i,k,j) / (c1(k)*mu(i,j) + c2(k))
+      END DO
+      END DO
+      END DO
+    ELSE IF ((km_opt == 2 .AND. .NOT. config_flags%tke_mix2_off) .OR. use_sms_3dtke(config_flags)) THEN
+      CALL diffuse_tke(tke_tendf, xkmh, .TRUE.)
+    END IF
 
     IF ((n_moist .ge. PARAM_FIRST_SCALAR) .and. (.not.config_flags%moist_mix2_off)) THEN
 
@@ -3094,6 +3124,9 @@ SUBROUTINE horizontal_diffusion_2 ( rt_tendf, ru_tendf, rv_tendf, rw_tendf,    &
 
       scalar_loop: do is = PARAM_FIRST_SCALAR, n_scalar
 
+! the MYNN TKE is not diffused here when its horizontal transport is given to the MYNN-EDMF by def_3
+        IF (mynn_transport .AND. is == P_QKE_ADV) CYCLE scalar_loop
+
         CALL horizontal_diffusion_s( scalar_tendf(ims,kms,jms,is),     &
                                      config_flags,                     &
                                      scalar(ims,kms,jms,is),           &
@@ -3110,7 +3143,25 @@ SUBROUTINE horizontal_diffusion_2 ( rt_tendf, ru_tendf, rv_tendf, rw_tendf,    &
 
     ENDIF
 
-    END SUBROUTINE horizontal_diffusion_2
+  CONTAINS
+
+    SUBROUTINE diffuse_tke(tendency, diffusivity, double_flux)
+      REAL, DIMENSION(ims:ime,kms:kme,jms:jme), INTENT(INOUT) :: tendency
+      REAL, DIMENSION(ims:ime,kms:kme,jms:jme), INTENT(IN) :: diffusivity
+      LOGICAL, INTENT(IN) :: double_flux
+
+      CALL horizontal_diffusion_s(tendency, config_flags, tke,       &
+                                  msftx, msfty, msfux, msfuy,         &
+                                  msfvx, msfvy, diffusivity, rdx, rdy,&
+                                  fnm, fnp, cf1, cf2, cf3,            &
+                                  zx, zy, rdz, rdzw, dnw, dn, rho,    &
+                                  double_flux,                        &
+                                  ids, ide, jds, jde, kds, kde,       &
+                                  ims, ime, jms, jme, kms, kme,       &
+                                  its, ite, jts, jte, kts, kte        )
+    END SUBROUTINE diffuse_tke
+
+END SUBROUTINE horizontal_diffusion_2
 
 !=======================================================================
 !=======================================================================
@@ -3807,21 +3858,8 @@ SUBROUTINE horizontal_diffusion_s (tendency, config_flags,                &
    ktes1=kte-1
    ktes2=kte-2
 
-   i_start = its
-   i_end   = MIN(ite,ide-1)
-   j_start = jts
-   j_end   = MIN(jte,jde-1)
-
-   IF ( config_flags%open_xs .or. config_flags%specified .or. &
-        config_flags%nested) i_start = MAX(ids+1,its)
-   IF ( config_flags%open_xe .or. config_flags%specified .or. &
-        config_flags%nested) i_end   = MIN(ide-2,ite)
-   IF ( config_flags%open_ys .or. config_flags%specified .or. &
-        config_flags%nested) j_start = MAX(jds+1,jts)
-   IF ( config_flags%open_ye .or. config_flags%specified .or. &
-        config_flags%nested) j_end   = MIN(jde-2,jte)
-      IF ( config_flags%periodic_x ) i_start = its
-      IF ( config_flags%periodic_x ) i_end = MIN(ite,ide-1)
+   CALL diffusion_bounds(config_flags, ids, ide, jds, jde, its, ite, jts, jte, &
+                         i_start, i_end, j_start, j_end)
 
 ! diffusion of the TKE needs mutiple 2
 
@@ -5275,34 +5313,6 @@ END SUBROUTINE nonlocal_flux
    RETURN
    END FUNCTION
 
-! partial function for local heat flux
-   FUNCTION pthl(d,h)
-   IMPLICIT NONE
-   REAL           :: pthl
-   REAL,PARAMETER :: pmin = 0.0,pmax = 1.0
-   REAL,PARAMETER :: a1 = 1.000, a2 = 0.870, a3 = -0.913,    &
-                     a4 = 1.000, a5 = 0.153, a6 = 0.278, a7 = 0.280
-   REAL,PARAMETER :: b1 = 2.0, b2 = 0.5
-   REAL           :: d,h,doh,num,den
-
-   if (h .ne. 0) then
-      doh  = d/h
-      num  = a1*(doh)**b1 + a2*(doh)**b2+a3
-      den  = a4*(doh)**b1 + a5*(doh)**b2+a6
-      pthl = a7*num/den+(1. - a7)
-   else
-      pthl = 1.
-   endif
-   pthl = max(pthl,pmin)
-   pthl = min(pthl,pmax)
-
-   IF(d.LE.100.) THEN  ! assume dx<=100m as LES
-      pthl = 0.0
-   ENDIF
-
-   RETURN
-   END FUNCTION
-
 ! partial function for momentum flux
    FUNCTION pu(d,h)
    IMPLICIT NONE
@@ -6078,7 +6088,7 @@ SUBROUTINE phy_bc ( config_flags,div,defor11,defor22,defor33,              &
    ENDIF
 
 !XZ
-   IF(config_flags%diff_opt .eq. 2 .and. config_flags%km_opt .eq. 5) THEN
+   IF( config_flags%diff_opt .eq. 2 .and. use_sms_3dtke(config_flags) ) THEN
    CALL set_physical_bc2d( gamu, 't', config_flags,                    &
                                    ids, ide, jds, jde,                 &
                                    ims, ime, jms, jme,                 &
@@ -6090,6 +6100,15 @@ SUBROUTINE phy_bc ( config_flags,div,defor11,defor22,defor33,              &
                                    ips, ipe, jps, jpe,                 &
                                    its, ite, jts, jte                  )
    CALL set_physical_bc3d( xkmv_meso,'t', config_flags,                &
+                                ids, ide, jds, jde, kds, kde,          &
+                                ims, ime, jms, jme, kms, kme,          &
+                                ips, ipe, jps, jpe, kps, kpe,          &
+                                its, ite, jts, jte, kts, kte           )
+   ENDIF
+
+! Fill TKE boundaries after every tile has converted MYNN QKE.
+   IF( config_flags%diff_opt .eq. 2 .and. use_mynn_3dtke(config_flags) ) THEN
+   CALL set_physical_bc3d( tke, 'p', config_flags,                     &
                                 ids, ide, jds, jde, kds, kde,          &
                                 ims, ime, jms, jme, kms, kme,          &
                                 ips, ipe, jps, jpe, kps, kpe,          &
@@ -6317,7 +6336,7 @@ END SUBROUTINE phy_bc
       IF ( config_flags%periodic_x ) i_end = MIN( ite, ide-1 )
 
 !XZ
-    IF(config_flags%km_opt.eq.5) THEN
+    IF(use_sms_3dtke(config_flags)) THEN
        DO j = j_start, j_end
        DO k = kts+1, ktf
        DO i = i_start, i_end
@@ -6467,11 +6486,13 @@ END SUBROUTINE phy_bc
 !XZ
     REAL                                                 & 
     :: delxy,coefc_m,pu1
+    LOGICAL :: sms
 !
 ! End declarations.
 !-----------------------------------------------------------------------
     c_k = config_flags%c_k
 
+    sms = use_sms_3dtke(config_flags)
     ce1 = ( c_k / 0.10 ) * 0.19
     ce2 = max( 0.0 , 0.93 - ce1 )
 
@@ -6514,7 +6535,7 @@ END SUBROUTINE phy_bc
         END IF
 
 ! XZ
-        IF(config_flags%km_opt.eq.5) THEN 
+        IF(sms) THEN
           delxy = SQRT(dx/msftx(i,j)*dy/msfty(i,j))
           pu1 = pu(delxy,hpbl(i,j))
           coefc_m = 0.3 !  
