@@ -53,8 +53,7 @@ CONTAINS
                                     vertical_diffusion_2, horizontal_diffusion_2, calculate_km_kh, &
                                     tke_rhs, cal_helicity, &
                                     nonlocal_flux,meso_length_scale,free_atmos_length, &
-                                    vertical_diffusion_implicit, & !XZ
-                                    tke_rhs_6, calc_def_2, calc_def_3, mynn_qke_to_tke ! km_opt=6
+                                    vertical_diffusion_implicit, use_sms_3dtke
     USE module_em, ONLY : calculate_phy_tend
     USE module_fddaobs_driver, ONLY : fddaobs_driver
     USE module_bc, ONLY : set_physical_bc3d, set_physical_bc2d
@@ -142,13 +141,7 @@ CONTAINS
     INTEGER  n
     LOGICAL :: stepsp_test
 
-! km_opt=6 (3D-TKE that can be blended with the MYNN-EDMF)
-!   tke3d_stand: 3D-TKE scheme computes its own TKE and vertical tendencies
-!                (km_opt=5, or km_opt=6 without bl_mynn_3dtke)
-!   tke3d_mynn : 3D-TKE blended with MYNN-EDMF. The vertical tendencies and the TKE
-!                come from the MYNN-EDMF, the dycore provides def_2 and def_3 and
-!                uses dku3d_h and dku3d_e for the horizontal diffusion
-    LOGICAL :: tke3d_stand, tke3d_mynn
+    LOGICAL :: tke3d_stand
 
 #if ( WRF_DFI_RADAR == 1 )
     INTEGER  i_start,i_end,j_start,j_end,i,j,k
@@ -161,9 +154,8 @@ CONTAINS
 
    rk_step = 1
 
-   tke3d_mynn  = ( config_flags%km_opt .eq. 6 ) .AND. ( config_flags%bl_mynn_3dtke .gt. 0 )
-   tke3d_stand = ( config_flags%km_opt .eq. 5 ) .OR.  &
-                 ( ( config_flags%km_opt .eq. 6 ) .AND. ( config_flags%bl_mynn_3dtke .eq. 0 ) )
+   tke3d_stand = use_sms_3dtke(config_flags)
+
       IF ((grid%skebs_on==1).and.(grid%id .EQ. 1 )) then
           ! update and backtransform T
           CALL RAND_PERT_UPDATE(grid,'T',                                     &
@@ -643,32 +635,12 @@ BENCH_START(calc_tke_tim)
                                  grid%msftx, grid%msfty,                                &
                                  grid%zx, grid%zy,                                      &
                                  grid%pblh, grid%dlk, grid%xkmv_meso,                   &  
-                                 grid%dku3d_h, grid%dku3d_e,                            &
+                                 grid%dku3d_h, grid%dku3d_e, grid%qke, grid%def_2,      &
                                  ids,ide, jds,jde, kds,kde,                             &
                                  ims,ime, jms,jme, kms,kme,                             &
                                  grid%i_start(ij), grid%i_end(ij),                      &
                                  grid%j_start(ij), grid%j_end(ij),                      &
                                  k_start    , k_end                          )
-
-! km_opt=6 blended with the MYNN-EDMF: provide the horizontal deformation squared
-! (used by the MYNN-EDMF in the next time step) and the MYNN TKE with its halos for
-! the horizontal TKE transport (def_3, calculated below)
-         IF( config_flags%diff_opt .eq. 2 .and. tke3d_mynn ) THEN
-           CALL calc_def_2( grid%def_2, config_flags,                                   &
-                            grid%defor11, grid%defor22, grid%defor12,                   &
-                            ids,ide, jds,jde, kds,kde,                                  &
-                            ims,ime, jms,jme, kms,kme,                                  &
-                            grid%i_start(ij), grid%i_end(ij),                           &
-                            grid%j_start(ij), grid%j_end(ij),                           &
-                            k_start    , k_end                          )
-
-           CALL mynn_qke_to_tke( grid%tke_2, grid%qke, config_flags,                    &
-                                 ids,ide, jds,jde, kds,kde,                             &
-                                 ims,ime, jms,jme, kms,kme,                             &
-                                 grid%i_start(ij), grid%i_end(ij),                      &
-                                 grid%j_start(ij), grid%j_end(ij),                      &
-                                 k_start    , k_end                          )
-         ENDIF
          ENDDO
        !$OMP END PARALLEL DO
 BENCH_END(calc_tke_tim)
@@ -935,7 +907,7 @@ to see if perturbation of moist potential temperature is OK.
 #endif
 
        IF( config_flags%diff_opt .eq. 2 .and. ( config_flags%km_opt .eq. 2 .or. &
-           config_flags%km_opt .eq. 5 ) ) THEN  ! XZ
+           tke3d_stand ) ) THEN
 
 BENCH_START(tke_rhs_tim)
          !$OMP PARALLEL DO   &
@@ -959,45 +931,6 @@ BENCH_START(tke_rhs_tim)
                          grid%ustm, grid%rho,                         &
                          grid%l_diss, grid%nlflux,                    & !XZ
                          grid%pblh, grid%dlk,                         & !XZ 
-                         ids, ide, jds, jde, kds, kde,                &
-                         ims, ime, jms, jme, kms, kme,                &
-                         grid%i_start(ij), grid%i_end(ij),            &
-                         grid%j_start(ij), grid%j_end(ij),            &
-                         k_start    , k_end                           )
-
-         ENDDO
-         !$OMP END PARALLEL DO
-BENCH_END(tke_rhs_tim)
-
-       ENDIF
-
-! km_opt=6: stand-alone 3D-TKE scheme. When blended with the MYNN-EDMF, the TKE
-! equation is solved by the MYNN-EDMF.
-       IF( config_flags%diff_opt .eq. 2 .and. config_flags%km_opt .eq. 6 .and. &
-           tke3d_stand ) THEN
-
-BENCH_START(tke_rhs_tim)
-         !$OMP PARALLEL DO   &
-         !$OMP PRIVATE ( ij )
-         DO ij = 1 , grid%num_tiles
-
-           CALL tke_rhs_6( tke_tend,grid%bn2,                           &
-                         config_flags,grid%defor11,grid%defor22,      &
-                         grid%defor33,                                &
-                         grid%defor12,grid%defor13,grid%defor23,      &
-                         grid%u_2,grid%v_2,grid%w_2,grid%div,         &
-                         grid%tke_2,grid%mut,grid%c1h,grid%c2h,       &
-                         th_phy,p_phy,p8w,t8w,grid%z,grid%fnm,        &
-                         grid%fnp,grid%cf1,grid%cf2,grid%cf3,         &
-                         grid%msftx,grid%msfty,grid%xkmh,             &
-                         grid%xkmv,grid%xkhv,grid%rdx,grid%rdy,       &
-                         grid%dx,grid%dy,grid%dt,grid%zx,grid%zy,     &
-                         grid%rdz,grid%rdzw,grid%dn,                  &
-                         grid%dnw,                                    &
-                         grid%hfx, grid%qfx, moist(ims,kms,jms,P_QV), &
-                         grid%ustm, grid%rho,                         &
-                         grid%l_diss, grid%nlflux,                    &
-                         grid%pblh, grid%dlk,                         &
                          ids, ide, jds, jde, kds, kde,                &
                          ims, ime, jms, jme, kms, kme,                &
                          grid%i_start(ij), grid%i_end(ij),            &
@@ -1094,11 +1027,11 @@ BENCH_END(tke_rhs_tim)
 
        IF(config_flags%diff_opt .eq. 2) THEN
 
-! km_opt=6 blended with the MYNN-EDMF: no vertical tendencies from the dycore; they come from the MYNN-EDMF
-         IF (config_flags%bl_pbl_physics .eq. 0 .and. .not. tke3d_mynn) THEN
+! In blended mode MYNN supplies all vertical tendencies.
+         IF (config_flags%bl_pbl_physics .eq. 0) THEN
 
 !XZ    implicit solver for vertical diffusion tendency
-         IF( config_flags%km_opt .eq. 5 .or. config_flags%km_opt .eq. 6 ) THEN
+         IF( tke3d_stand ) THEN
               !$OMP PARALLEL DO   &
               !$OMP PRIVATE ( ij )
               DO ij = 1 , grid%num_tiles
@@ -1162,26 +1095,6 @@ BENCH_END(vert_diff_tim)
          ENDIF
         ENDIF
 !
-! km_opt=6 blended with the MYNN-EDMF: horizontal transport of the MYNN TKE (def_3) with the
-! halos of tke_2 and xkhh (= dku3d_e); it is used by the MYNN-EDMF in the next time step
-       IF ( config_flags%diff_opt .eq. 2 .and. tke3d_mynn ) THEN
-         !$OMP PARALLEL DO   &
-         !$OMP PRIVATE ( ij )
-         DO ij = 1 , grid%num_tiles
-           CALL calc_def_3( grid%def_3, config_flags, grid%tke_2, grid%mut, grid%c1h, grid%c2h, &
-                            grid%msftx, grid%msfty, grid%msfux, grid%msfuy,                     &
-                            grid%msfvx, grid%msfvy, grid%xkhh, grid%rdx, grid%rdy,              &
-                            grid%fnm, grid%fnp, grid%cf1, grid%cf2, grid%cf3,                   &
-                            grid%zx, grid%zy, grid%rdz, grid%rdzw, grid%dnw, grid%dn, grid%rho, &
-                            ids, ide, jds, jde, kds, kde,                                       &
-                            ims, ime, jms, jme, kms, kme,                                       &
-                            grid%i_start(ij), grid%i_end(ij),                                   &
-                            grid%j_start(ij), grid%j_end(ij),                                   &
-                            k_start    , k_end                                                  )
-         ENDDO
-         !$OMP END PARALLEL DO
-       ENDIF
-!
 BENCH_START(hor_diff_tim)
          !$OMP PARALLEL DO   &
          !$OMP PRIVATE ( ij )
@@ -1189,7 +1102,7 @@ BENCH_START(hor_diff_tim)
 
            CALL wrf_debug ( 200 , ' call horizontal_diffusion_2' )
            CALL horizontal_diffusion_2( t_tendf, ru_tendf, rv_tendf, rw_tendf, &
-                                      tke_tend,                              &
+                                      tke_tend, grid%def_3, grid%mut, grid%c1h, grid%c2h, &
                                       moist_tend, num_moist,                  &
                                       chem_tend, num_chem,                   &
                                       scalar_tend, num_scalar,                 &
