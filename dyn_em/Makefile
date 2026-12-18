@@ -8,7 +8,6 @@ RM      =       rm -f
 MODULES =                 		\
         module_advect_em.o   		\
         module_ieva_em.o            \
-        module_3dtke.o              \
 	  module_diffusion_em.o  		\
 	  module_small_step_em.o 		\
         module_big_step_utilities_em.o  \

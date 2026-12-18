@@ -8,7 +8,7 @@
                                         P_QNS, P_QNR, P_QNG, P_QT, P_QNH, P_QVOLG, P_QKE_ADV ! XZ
     USE module_big_step_utilities_em, only: grid_config_rec_type, param_first_scalar, p_qv, p_qi, p_qc
     USE module_model_constants
-    USE module_3dtke, ONLY: sms_horizontal_k, pthl, mynn_horizontal_k, mynn_tke, horizontal_deformation_sq
+    USE module_bl_mynnedmf_3dtke, ONLY: sms_horizontal_k, pthl, mynn_horizontal_k, mynn_tke, horizontal_deformation_sq
 
     PRIVATE :: diffusion_bounds, tke_slope_factor
 
