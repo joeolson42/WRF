@@ -15,7 +15,6 @@ target_sources(
                 PRIVATE
                   module_advect_em.F
                   module_ieva_em.F
-                  module_3dtke.F
                   module_diffusion_em.F
                   module_small_step_em.F
                   module_big_step_utilities_em.F
