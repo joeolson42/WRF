@@ -8,7 +8,7 @@
                                         P_QNS, P_QNR, P_QNG, P_QT, P_QNH, P_QVOLG, P_QKE_ADV ! XZ
     USE module_big_step_utilities_em, only: grid_config_rec_type, param_first_scalar, p_qv, p_qi, p_qc
     USE module_model_constants
-    USE module_bl_mynnedmf_3dtke, ONLY: sms_horizontal_k, pthl, mynn_horizontal_k, mynn_tke, horizontal_deformation_sq
+    USE module_bl_mynnedmf_3dtke, ONLY: sms_horizontal_k, pthl, my3d_horizontal_k, my3d_tke, horizontal_deformation_sq
 
     PRIVATE :: diffusion_bounds, tke_slope_factor
 
@@ -1360,7 +1360,7 @@
       CASE (2, 5, 6)
         IF (use_mynn_3dtke(config_flags)) THEN
 ! Fill the complete tile before exchanging TKE halos, including specified boundaries.
-          tke(its:i_end,kts:ktf,jts:j_end) = mynn_tke(qke(its:i_end,kts:ktf,jts:j_end))
+          tke(its:i_end,kts:ktf,jts:j_end) = my3d_tke(qke(its:i_end,kts:ktf,jts:j_end))
           CALL diffusion_bounds(config_flags, ids, ide, jds, jde, its, ite, jts, jte, &
                                 i_start, i_end, j_start, j_end)
           DO j = j_start, j_end
@@ -1369,7 +1369,7 @@
             dxm = dx/msftx(i,j)
             dym = dy/msfty(i,j)
             alpha = tke_slope_factor(zx(i:i+1,k:k+1,j), zy(i,k:k+1,j:j+1), rdzw(i,k,j), dxm, dym)
-            CALL mynn_horizontal_k(dku3d_h(i,k,j), dku3d_e(i,k,j), dxm, dym, alpha, dt, &
+            CALL my3d_horizontal_k(dku3d_h(i,k,j), dku3d_e(i,k,j), dxm, dym, alpha, dt, &
                                    mix_upper_bound, xkmh(i,k,j), xkhh(i,k,j))
             xkmv(i,k,j) = xkmh(i,k,j)  ! Horizontal diffusion of w
             xkhv(i,k,j) = 0.0
