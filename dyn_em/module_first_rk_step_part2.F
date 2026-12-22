@@ -53,7 +53,8 @@ CONTAINS
                                     vertical_diffusion_2, horizontal_diffusion_2, calculate_km_kh, &
                                     tke_rhs, cal_helicity, &
                                     nonlocal_flux,meso_length_scale,free_atmos_length, &
-                                    vertical_diffusion_implicit, use_sms_3dtke
+                                    vertical_diffusion_implicit, & !XZ 
+                                    mynn_3dtke_scales, mynn_3dtke_standalone
     USE module_em, ONLY : calculate_phy_tend
     USE module_fddaobs_driver, ONLY : fddaobs_driver
     USE module_bc, ONLY : set_physical_bc3d, set_physical_bc2d
@@ -141,8 +142,6 @@ CONTAINS
     INTEGER  n
     LOGICAL :: stepsp_test
 
-    LOGICAL :: tke3d_stand
-
 #if ( WRF_DFI_RADAR == 1 )
     INTEGER  i_start,i_end,j_start,j_end,i,j,k
 #endif
@@ -153,8 +152,6 @@ CONTAINS
  ! tendencies first (separate from dry dynamics).
 
    rk_step = 1
-
-   tke3d_stand = use_sms_3dtke(config_flags)
 
       IF ((grid%skebs_on==1).and.(grid%id .EQ. 1 )) then
           ! update and backtransform T
@@ -583,7 +580,7 @@ BENCH_START(calc_tke_tim)
          DO ij = 1 , grid%num_tiles
 
 !XZ
-         IF( config_flags%diff_opt .eq. 2 .and. tke3d_stand ) THEN
+         IF( config_flags%diff_opt .eq. 2 .and. config_flags%km_opt .eq. 5 ) THEN
            CALL nonlocal_flux(config_flags,grid%nlflux,grid%gamu,grid%gamv,      &
                               grid%pblh,grid%kpbl,grid%dx,grid%dy,grid%dt,       &
                               grid%ust,grid%hfx,grid%qfx,grid%br,ep_1,ep_2,      & 
@@ -616,6 +613,19 @@ BENCH_START(calc_tke_tim)
                                   grid%i_start(ij), grid%i_end(ij),              &
                                   grid%j_start(ij), grid%j_end(ij),              &
                                   k_start, k_end  ) 
+         ELSE IF( config_flags%diff_opt .eq. 2 .and. mynn_3dtke_standalone(config_flags) ) THEN
+           CALL mynn_3dtke_scales(config_flags,grid%nlflux,grid%gamu,grid%gamv,  &
+                                  grid%pblh,grid%kpbl,grid%dlk,grid%elmin,       &
+                                  grid%dx,grid%dy,grid%ust,grid%hfx,grid%br,     &
+                                  grid%rmol,grid%wspd,ep_1,                      &
+                                  grid%u_phy,grid%v_phy,th_phy,grid%rho,         &
+                                  grid%tke_2,p8w,t8w,moist,num_moist,            &
+                                  grid%msftx,grid%msfty,grid%rdzw,grid%rdz,      &
+                                  ids, ide, jds, jde, kds, kde,                  &
+                                  ims, ime, jms, jme, kms, kme,                  &
+                                  grid%i_start(ij), grid%i_end(ij),              &
+                                  grid%j_start(ij), grid%j_end(ij),              &
+                                  k_start, k_end  )
          ENDIF
 !!
 
@@ -907,7 +917,7 @@ to see if perturbation of moist potential temperature is OK.
 #endif
 
        IF( config_flags%diff_opt .eq. 2 .and. ( config_flags%km_opt .eq. 2 .or. &
-           tke3d_stand ) ) THEN
+           config_flags%km_opt .eq. 5 .or. mynn_3dtke_standalone(config_flags) ) ) THEN  ! XZ
 
 BENCH_START(tke_rhs_tim)
          !$OMP PARALLEL DO   &
@@ -1027,11 +1037,10 @@ BENCH_END(tke_rhs_tim)
 
        IF(config_flags%diff_opt .eq. 2) THEN
 
-! In blended mode MYNN supplies all vertical tendencies.
          IF (config_flags%bl_pbl_physics .eq. 0) THEN
 
 !XZ    implicit solver for vertical diffusion tendency
-         IF( tke3d_stand ) THEN
+         IF( config_flags%km_opt .eq. 5 .or. mynn_3dtke_standalone(config_flags) ) THEN
               !$OMP PARALLEL DO   &
               !$OMP PRIVATE ( ij )
               DO ij = 1 , grid%num_tiles
