@@ -389,6 +389,38 @@
       END IF
 
 !-----------------------------------------------------------------------
+! km_opt=6 is the 3D-TKE scheme that can be blended with the MYNN-EDMF.
+! It must work with diff_opt=2 and has two modes:
+!  - stand-alone (like km_opt=5): bl_pbl_physics=0 and bl_mynn_3dtke=0
+!  - blended with MYNN-EDMF: bl_pbl_physics=5 and bl_mynn_3dtke=1 (this
+!    is the only case for which km_opt is set to 6 above)
+!-----------------------------------------------------------------------
+      DO i = 1, model_config_rec % max_dom
+         IF ( .NOT. model_config_rec % grid_allowed(i) ) CYCLE
+         IF ( model_config_rec % km_opt(i) .EQ. 6 ) THEN
+            IF ( model_config_rec % diff_opt(i) .NE. 2  ) THEN
+               wrf_err_message = '--- ERROR: km_opt=6 (3D-TKE scheme) can only work with diff_opt=2 '
+               CALL wrf_message ( wrf_err_message )
+               wrf_err_message = '--- ERROR: Fix km_opt (or bl_mynn_3dtke) or diff_opt in namelist.input.'
+               CALL wrf_debug ( 0, TRIM( wrf_err_message ) )
+               count_fatal_error = count_fatal_error + 1
+            END IF
+            IF ( .NOT. ( ( model_config_rec % bl_pbl_physics(i) .EQ. 0 .AND.            &
+                           model_config_rec % bl_mynn_3dtke(i)  .EQ. 0 ) .OR.           &
+                         ( model_config_rec % bl_pbl_physics(i) .EQ. MYNNPBLSCHEME .AND. &
+                           model_config_rec % bl_mynn_3dtke(i)  .EQ. 1 ) ) ) THEN
+               wrf_err_message = '--- ERROR: km_opt=6 requires either bl_pbl_physics=0 and bl_mynn_3dtke=0 (stand-alone),'
+               CALL wrf_message ( wrf_err_message )
+               wrf_err_message = '--- ERROR:   or bl_pbl_physics=5 (MYNN-EDMF) and bl_mynn_3dtke=1 (blended).'
+               CALL wrf_message ( wrf_err_message )
+               wrf_err_message = '--- ERROR: Fix km_opt, bl_pbl_physics, or bl_mynn_3dtke in namelist.input.'
+               CALL wrf_debug ( 0, TRIM( wrf_err_message ) )
+               count_fatal_error = count_fatal_error + 1
+            END IF
+         END IF
+      ENDDO
+
+!-----------------------------------------------------------------------
 ! Check  MAD-WRF configuration
 !-----------------------------------------------------------------------
       DO i = 1, model_config_rec % max_dom
@@ -410,7 +442,9 @@
 !-----------------------------------------------------------------------
       DO i = 1, model_config_rec % max_dom
          IF ( .NOT. model_config_rec % grid_allowed(i) ) CYCLE
-         IF ( model_config_rec % km_opt(i) .EQ. 5 .AND. &
+         IF ( ( model_config_rec % km_opt(i) .EQ. 5 .OR.                    &
+                ( model_config_rec % km_opt(i) .EQ. 6 .AND.                 &
+                  model_config_rec % bl_pbl_physics(i) .EQ. 0 ) ) .AND.     &
               (model_config_rec % sf_sfclay_physics(i) .NE. nosfcscheme     .AND. &
                model_config_rec % sf_sfclay_physics(i) .NE. sfclayscheme    .AND. &
                model_config_rec % sf_sfclay_physics(i) .NE. sfclayrevscheme .AND. &
@@ -1384,13 +1418,15 @@
 
 #if (EM_CORE == 1)
 !-----------------------------------------------------------------------
-! scale-aware KF cannot work with 3DTKE (km_opt=5)
+! scale-aware KF cannot work with 3DTKE (km_opt=5, or stand-alone km_opt=6)
 !-----------------------------------------------------------------------
 
       oops = 0
       DO i = 1, model_config_rec % max_dom
          IF ( .NOT. model_config_rec % grid_allowed(i) ) CYCLE
-         IF ( ( model_config_rec%km_opt(i) .EQ. SMS_3DTKE ) .AND. &
+         IF ( ( ( model_config_rec%km_opt(i) .EQ. SMS_3DTKE ) .OR.                 &
+                ( ( model_config_rec%km_opt(i) .EQ. MYNN_3DTKE ) .AND.             &
+                  ( model_config_rec%bl_pbl_physics(i) .EQ. 0 ) ) ) .AND.          &
               ( model_config_rec%cu_physics(i) .EQ. MSKFSCHEME ) ) THEN
             oops = oops + 1
          END IF
