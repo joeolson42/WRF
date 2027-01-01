@@ -20,11 +20,12 @@
    USE module_dm, ONLY : wrf_dm_min_real, wrf_dm_max_real, wrf_dm_maxval, &
         ntasks_x, ntasks_y, &
         local_communicator_periodic, local_communicator, mytask, ntasks
+
 #else
    USE module_dm, ONLY : wrf_dm_min_real, wrf_dm_max_real
 #endif
    USE module_comm_dm
-   USE module_llxy, ONLY : proj_cassini
+   USE module_llxy, ONLY : proj_cassini, PROJ_LC
    USE module_physics_init
    USE NoahmpGroundwaterInitMod, ONLY: NoahmpGroundwaterInitMain
    USE module_lightning_driver, ONLY : lightning_init
@@ -145,6 +146,7 @@
               ifms, ifme, jfms, jfme, kfms, kfme, &
               ifps, ifpe, jfps, jfpe, kfps, kfpe
    real :: cen_lat, cen_lon, truelat1, truelat2, stand_lon
+   logical :: is_cfbm_initialized = .false.
 #endif
 
 
@@ -323,6 +325,9 @@
        ENDDO
        ENDDO
     endif
+
+! Initialize mask-based tiles before stochastic spinup uses the tile bounds.
+   CALL set_tiles ( grid , grid%imask_nostag, ims, ime, jms, jme, ips, ipe, jps, jpe )
 
 !   --- SETUP AND INITIALIZE STOCHASTIC PERTURBATION SCHEMES ---
 
@@ -1002,7 +1007,6 @@
 !-----------------------------------------------------------------------------
 
 
-   CALL set_tiles ( grid , grid%imask_nostag, ims, ime, jms, jme, ips, ipe, jps, jpe )
 !
 ! Phy init can do reads and broadcasts when initializing physics -- landuse for example. However, if
 ! we're running on a reduced mesh (that is, some tasks don't have any work) we have to at least let them
@@ -2246,6 +2250,38 @@ DEALLOCATE(dz8w)
        ! Community Fire Behavior model
      case (1)
 #ifdef WRF_CFBM
+       Init_cfbm: if (.not. is_cfbm_initialized) then
+#ifdef DM_PARALLEL
+         ! Broadcast the namelist
+       call grid%cfbm_namelist%Broadcast_nml (grid%communicator)
+#endif
+
+         ! WRF owns restart selection and checkpoint scheduling. Check the
+         ! original CFBM input before replacing its logical restart flag.
+       if (grid%cfbm_namelist%restart_interval /= -1) then
+         call wrf_error_fatal ('Coupled CFBM requires restart_interval = -1 in namelist.cfbm; ' // &
+             'set checkpoint timing in WRF namelist.input')
+       end if
+       if (grid%cfbm_namelist%restart .and. .not. config_flags%restart) then
+         call wrf_error_fatal ('CFBM restart = .true. requires WRF restart = .true. in namelist.input; ' // &
+             'coupled restart needs matching atmosphere and fire checkpoints')
+       end if
+
+       if (wrf_dm_on_monitor()) then
+         write (message, '(a,l1)') 'CFBM restart selection is controlled by WRF: restart = ', config_flags%restart
+         call wrf_message (trim (message))
+         call wrf_message ('CFBM checkpoint timing is controlled by the WRF restart alarm; ' // &
+             'namelist.cfbm restart_interval = -1 disables only independent CFBM scheduling')
+       end if
+
+       if (abs (grid%dt - grid%cfbm_namelist%dt) > 1.0e-5) then
+         call wrf_error_fatal ('CFBM dt should match WRF dt for the fire domain')
+       end if
+
+       if (config_flags%map_proj /= PROJ_LC) then
+         call wrf_error_fatal ('CFBM only supports Lambert Conformal projections at this moment')
+       end if
+
          ! Get fire dims
        call get_ijk_from_subgrid (grid, ifds, ifde, jfds, jfde, kfds, kfde, &
                                         ifms, ifme, jfms, jfme, kfms, kfme, &
@@ -2264,6 +2300,7 @@ DEALLOCATE(dz8w)
        grid%cfbm_namelist%start_hour = config_flags%start_hour
        grid%cfbm_namelist%start_minute = config_flags%start_minute
        grid%cfbm_namelist%start_second = config_flags%start_second
+       grid%cfbm_namelist%restart = config_flags%restart
        grid%cfbm_namelist%end_year = config_flags%end_year
        grid%cfbm_namelist%end_month = config_flags%end_month
        grid%cfbm_namelist%end_day = config_flags%end_day
@@ -2280,7 +2317,11 @@ DEALLOCATE(dz8w)
            sr_x = config_flags%sr_x, sr_y = config_flags%sr_y, &
            map_proj = config_flags%map_proj, cen_lat = cen_lat, cen_lon = cen_lon, truelat1 = truelat1, &
            truelat2 = truelat2, stand_lon = stand_lon, nfuel_cat = grid%nfuel_cat, zsf = grid%zsf, &
-           dzdxf = grid%dzdxf, dzdyf = grid%dzdyf)
+           dzdxf = grid%dzdxf, dzdyf = grid%dzdyf, communicator = grid%communicator)
+
+         is_cfbm_initialized = .true.
+
+       end if Init_cfbm
 #else
        call wrf_error_fatal ('CFBM requires compilation with CMake')
 #endif

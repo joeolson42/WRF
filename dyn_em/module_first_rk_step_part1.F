@@ -56,7 +56,8 @@ CONTAINS
 #ifdef DM_PARALLEL
     USE module_dm, ONLY : local_communicator, mytask, ntasks, ntasks_x, ntasks_y, local_communicator_periodic, wrf_dm_maxval
     USE module_comm_dm, ONLY : halo_em_phys_a_sub,halo_em_fdda_sfc_sub,halo_pwp_sub,halo_em_chem_e_3_sub, &
-    halo_em_chem_e_5_sub, halo_em_hydro_noahmp_sub
+    halo_em_chem_e_5_sub, halo_em_hydro_noahmp_sub, halo_em_tracer_e_5_sub, halo_em_cfbm_sub
+    USE module_comm_dm, ONLY : halo_em_cfbm_winds_sub
 #if ( WRFPLUS == 1 )
     USE module_comm_dm, ONLY : halo_em_phys_a_bl_surf_sub
 #endif
@@ -64,10 +65,11 @@ CONTAINS
     USE module_utility
 
 #ifdef WRF_CFBM
-      ! CFBM
+      ! CFBM modules
     use advance_mod, only : Advance_state
-    use wrf_mod, only : Interp_wrf2dvar_to_cfbm, Interp_wrfwinds_to_cfbm
-    use wrf_mod, only : Provide_atm_feedback
+    use wrf_mod, only : Interp_wrfwinds_to_cfbm, Provide_atm_feedback
+    use interp_mod, only : VINTERP_WINDS_FROM_3D_WINDS, VINTERP_WINDS_FROM_10M_WINDS
+    use coupling_mod, only : Interp_horizontal
 #endif
 
     IMPLICIT NONE
@@ -1268,6 +1270,9 @@ BENCH_START(pbl_driver_tim)
      &        ,DQKE=grid%dqke,QWT=grid%qWT                                &
      &        ,QSHEAR=grid%qSHEAR,QBUOY=grid%qBUOY,QDISS=grid%qDISS       &
      &        ,tke_budget=config_flags%tke_budget                         &
+     &        ,bl_mynn_3dtke=config_flags%bl_mynn_3dtke                   &
+     &        ,def_2=grid%def_2,def_3=grid%def_3                          &
+     &        ,dku3d_h=grid%dku3d_h,dku3d_e=grid%dku3d_e                  &
      &        ,bl_mynn_cloudpdf=config_flags%bl_mynn_cloudpdf             &
      &        ,bl_mynn_mixlength=config_flags%bl_mynn_mixlength           &
      &        ,qc_bl=grid%qc_bl,qi_bl=grid%qi_bl,cldfra_bl=grid%cldfra_bl &
@@ -1278,7 +1283,8 @@ BENCH_START(pbl_driver_tim)
      &        ,bl_mynn_mixscalars=config_flags%bl_mynn_mixscalars         &
      &        ,bl_mynn_mixaerosols=config_flags%bl_mynn_mixaerosols       &
      &        ,bl_mynn_mixnumcon=config_flags%bl_mynn_mixnumcon           &
-     &        ,bl_mynn_output=config_flags%bl_mynn_output                 &
+     &        ,bl_mynn_diags2d=config_flags%bl_mynn_diags2d               & 
+     &        ,bl_mynn_diags3d=config_flags%bl_mynn_diags3d               &
      &        ,bl_mynn_cloudmix=config_flags%bl_mynn_cloudmix             &
      &        ,bl_mynn_mixqt=config_flags%bl_mynn_mixqt                   &
      &        ,bl_mynn_ess=config_flags%bl_mynn_ess                       &     
@@ -1298,7 +1304,11 @@ BENCH_START(pbl_driver_tim)
      &        ,excess_h=grid%excess_h,excess_q=grid%excess_q              &
      &        ,ktop_plume=grid%ktop_plume,nupdraft=grid%nupdraft          & 
      &        ,kbot_shallow=grid%kbot_shallow,mf_at_base=grid%mf_at_base  &
-     &        ,spp_pbl=config_flags%spp_pbl                               &
+     &        ,lwp_bl=grid%lwp_bl,iwp_bl=grid%iwp_bl,swp_bl=grid%swp_bl   &
+     &        ,cldceil=grid%cldceil                                       &
+     &        ,wspd10=grid%wspd10,wspd80=grid%wspd80,wspd160=grid%wspd160 &
+     &        ,maxcldfra=grid%maxcldfra,maxcldfra_pbl=grid%maxcldfra_pbl  &
+    &        ,spp_pbl=config_flags%spp_pbl                               &
      &        ,pattern_spp_pbl=grid%pattern_spp_pbl                       &
      &        ,restart=config_flags%restart,cycling=config_flags%cycling  &
 !EEPS for ARW
@@ -1411,38 +1421,85 @@ BENCH_END(pbl_driver_tim)
 #ifdef WRF_CFBM
        case (1)
            ! Interpolate from Atm to fire grid
-         call Interp_wrf2dvar_to_cfbm (grid%znt, ims, ime, jms, jme, &
+#ifdef DM_PARALLEL
+#     include "HALO_EM_CFBM.inc"
+#endif
+         ! Mass-field domain ends are inclusive; pass memory bounds separately.
+         call Interp_horizontal (grid%znt, grid%fire_state%proj, ims, ime, jms, jme, &
+             ids, ide - 1, jds, jde - 1, &
              grid%fire_state%ifms, grid%fire_state%ifme, grid%fire_state%jfms, grid%fire_state%jfme, &
-             grid%fire_state%ifps, grid%fire_state%ifpe, grid%fire_state%jfps, grid%fire_state%jfpe, &
-             grid%fire_state%lats, grid%fire_state%lons, grid%fire_state%proj, grid%fire_state%fz0)
+             grid%fire_state%num_tiles, grid%fire_state%i_start, grid%fire_state%i_end, grid%fire_state%j_start, &
+             grid%fire_state%j_end, grid%cfbm_namelist%hinterp_opt, grid%fire_state%lats, grid%fire_state%lons, &
+             grid%fire_state%fz0)
 
-         call Interp_wrf2dvar_to_cfbm (grid%t2, ims, ime, jms, jme, &
+         call Interp_horizontal (grid%t2, grid%fire_state%proj, ims, ime, jms, jme, &
+             ids, ide - 1, jds, jde - 1, &
              grid%fire_state%ifms, grid%fire_state%ifme, grid%fire_state%jfms, grid%fire_state%jfme, &
-             grid%fire_state%ifps, grid%fire_state%ifpe, grid%fire_state%jfps, grid%fire_state%jfpe, &
-             grid%fire_state%lats, grid%fire_state%lons, grid%fire_state%proj, grid%fire_state%fire_t2)
+             grid%fire_state%num_tiles, grid%fire_state%i_start, grid%fire_state%i_end, grid%fire_state%j_start, &
+             grid%fire_state%j_end, grid%cfbm_namelist%hinterp_opt, grid%fire_state%lats, grid%fire_state%lons, &
+             grid%fire_state%fire_t2)
 
-         call Interp_wrf2dvar_to_cfbm (grid%q2, ims, ime, jms, jme, &
+         call Interp_horizontal (grid%q2, grid%fire_state%proj, ims, ime, jms, jme, &
+             ids, ide - 1, jds, jde - 1, &
              grid%fire_state%ifms, grid%fire_state%ifme, grid%fire_state%jfms, grid%fire_state%jfme, &
-             grid%fire_state%ifps, grid%fire_state%ifpe, grid%fire_state%jfps, grid%fire_state%jfpe, &
-             grid%fire_state%lats, grid%fire_state%lons, grid%fire_state%proj, grid%fire_state%fire_q2)
+             grid%fire_state%num_tiles, grid%fire_state%i_start, grid%fire_state%i_end, grid%fire_state%j_start, &
+             grid%fire_state%j_end, grid%cfbm_namelist%hinterp_opt, grid%fire_state%lats, grid%fire_state%lons, &
+             grid%fire_state%fire_q2)
 
-         call Interp_wrf2dvar_to_cfbm (grid%psfc, ims, ime, jms, jme, &
+         call Interp_horizontal (grid%psfc, grid%fire_state%proj, ims, ime, jms, jme, &
+             ids, ide - 1, jds, jde - 1, &
              grid%fire_state%ifms, grid%fire_state%ifme, grid%fire_state%jfms, grid%fire_state%jfme, &
-             grid%fire_state%ifps, grid%fire_state%ifpe, grid%fire_state%jfps, grid%fire_state%jfpe, &
-             grid%fire_state%lats, grid%fire_state%lons, grid%fire_state%proj, grid%fire_state%fire_psfc)
+             grid%fire_state%num_tiles, grid%fire_state%i_start, grid%fire_state%i_end, grid%fire_state%j_start, &
+             grid%fire_state%j_end, grid%cfbm_namelist%hinterp_opt, grid%fire_state%lats, grid%fire_state%lons, &
+             grid%fire_state%fire_psfc)
 
-         call Interp_wrf2dvar_to_cfbm (grid%rainc + grid%rainnc, ims, ime, jms, jme, &
+         call Interp_horizontal (grid%rainc + grid%rainnc, grid%fire_state%proj, ims, ime, jms, jme, &
+             ids, ide - 1, jds, jde - 1, &
              grid%fire_state%ifms, grid%fire_state%ifme, grid%fire_state%jfms, grid%fire_state%jfme, &
-             grid%fire_state%ifps, grid%fire_state%ifpe, grid%fire_state%jfps, grid%fire_state%jfpe, &
-             grid%fire_state%lats, grid%fire_state%lons, grid%fire_state%proj, grid%fire_state%fire_rain)
+             grid%fire_state%num_tiles, grid%fire_state%i_start, grid%fire_state%i_end, grid%fire_state%j_start, &
+             grid%fire_state%j_end, grid%cfbm_namelist%hinterp_opt, grid%fire_state%lats, grid%fire_state%lons, &
+             grid%fire_state%fire_rain)
 
-         call Interp_wrfwinds_to_cfbm (grid%u_phy, grid%v_phy, grid%z_at_w, ims, ime, kms, kme, jms, jme, &
-             grid%fire_state%ifms, grid%fire_state%ifme, grid%fire_state%jfms, grid%fire_state%jfme, &
-             grid%fire_state%ifps, grid%fire_state%ifpe, grid%fire_state%jfps, grid%fire_state%jfpe, &
-             grid%fire_state%kfds, grid%fire_state%kfde, &
-             grid%fire_state%lats, grid%fire_state%lons, grid%fire_state%proj, grid%fire_state%fz0,  &
-             grid%cfbm_namelist%fire_lsm_zcoupling, grid%cfbm_namelist%fire_lsm_zcoupling_ref, &
-             grid%cfbm_namelist%fire_wind_height, grid%fire_state%uf, grid%fire_state%vf)
+         Select_vinterp_opt: select case  (grid%cfbm_namelist%wind_vinterp_opt)
+           case (VINTERP_WINDS_FROM_3D_WINDS)
+             ! Remapping near MPI patch edges needs current neighboring profiles,
+             ! including on the first step after loading a restart checkpoint.
+#ifdef DM_PARALLEL
+#     include "HALO_EM_CFBM_WINDS.inc"
+#endif
+             call Interp_wrfwinds_to_cfbm (grid%u_phy, grid%v_phy, grid%z_at_w, ims, ime, kms, kme, jms, jme, &
+                 ids, ide - 1, jds, jde - 1, &
+                 grid%fire_state%ifms, grid%fire_state%ifme, grid%fire_state%jfms, grid%fire_state%jfme, &
+                 grid%fire_state%kfds, grid%fire_state%kfde, &
+                 grid%fire_state%num_tiles, grid%fire_state%i_start, grid%fire_state%i_end, &
+                 grid%fire_state%j_start, grid%fire_state%j_end, &
+                 grid%fire_state%lats, grid%fire_state%lons, grid%fire_state%proj, grid%fire_state%fz0, &
+                 grid%fire_state%zsf, &
+                 grid%cfbm_namelist%fire_lsm_zcoupling, grid%cfbm_namelist%fire_lsm_zcoupling_ref, &
+                 grid%cfbm_namelist%fire_wind_height, grid%fire_state%uf, grid%fire_state%vf, &
+                 grid%cfbm_namelist%hinterp_opt)
+
+           case (VINTERP_WINDS_FROM_10M_WINDS)
+             call Interp_horizontal (grid%u10, grid%fire_state%proj, ims, ime, jms, jme, &
+                 ids, ide - 1, jds, jde - 1, &
+                 grid%fire_state%ifms, grid%fire_state%ifme, grid%fire_state%jfms, grid%fire_state%jfme, &
+                 grid%fire_state%num_tiles, grid%fire_state%i_start, grid%fire_state%i_end, grid%fire_state%j_start, &
+                 grid%fire_state%j_end, grid%cfbm_namelist%hinterp_opt, grid%fire_state%lats, grid%fire_state%lons, &
+                 grid%fire_state%uf)
+
+             call Interp_horizontal (grid%v10, grid%fire_state%proj, ims, ime, jms, jme, &
+                 ids, ide - 1, jds, jde - 1, &
+                 grid%fire_state%ifms, grid%fire_state%ifme, grid%fire_state%jfms, grid%fire_state%jfme, &
+                 grid%fire_state%num_tiles, grid%fire_state%i_start, grid%fire_state%i_end, grid%fire_state%j_start, &
+                 grid%fire_state%j_end, grid%cfbm_namelist%hinterp_opt, grid%fire_state%lats, grid%fire_state%lons, &
+                 grid%fire_state%vf)
+
+             call grid%fire_state%Apply_wafs ()
+
+           case default
+             call wrf_error_fatal ('The vertical wind interpolation option does not exist in CFBM')
+
+         end select Select_vinterp_opt
 
          call Advance_state (grid = grid%fire_state, config_flags = grid%cfbm_namelist)
 
@@ -1478,11 +1535,22 @@ BENCH_END(pbl_driver_tim)
                grid%rthfrten, grid%rqvfrten)          ! theta and Qv tendencies
            end do
            !$OMP END PARALLEL DO
+
+           if (config_flags%tracer_opt == 3) then
+#ifdef DM_PARALLEL
+#     include "HALO_EM_TRACER_E_5.inc"
+#endif
+           end if
          else
            call wrf_error_fatal ('num_tiles in WRF and CFBM should match')
          endif
 
          call grid%fire_state%Handle_output (grid%cfbm_namelist)
+
+         ! Write matching fire state when WRF schedules a restart checkpoint.
+         if (present (restart_flag)) then
+           if (restart_flag) call grid%fire_state%Write_restart (grid%cfbm_namelist)
+         end if
 #endif
        case (2)
 ! Jan Mandel's call to SFIRE
@@ -1814,8 +1882,10 @@ BENCH_START(shcu_driver_tim)
 
 #if (WRF_CHEM == 1)
 #ifdef DM_PARALLEL
-      IF( config_flags%shcu_physics == CAMUWSHCUSCHEME ) THEN
-         CALL wrf_debug ( 200 , ' call HALO CHEM AFTER SHALLOW CUMULUS' )
+      ! Grell-Freitas also updates chemistry in place before scalar advection.
+      IF( config_flags%shcu_physics == CAMUWSHCUSCHEME .OR. &
+          (config_flags%cu_physics == GFLSCHEME .AND. num_chem >= PARAM_FIRST_SCALAR) ) THEN
+         CALL wrf_debug ( 200 , ' call HALO CHEM AFTER CUMULUS' )
          IF      ( config_flags%h_sca_adv_order <= 4 ) THEN
 #      include "HALO_EM_CHEM_E_3.inc"
          ELSE IF ( config_flags%h_sca_adv_order <= 6 ) THEN
