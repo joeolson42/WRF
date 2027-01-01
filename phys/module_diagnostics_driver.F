@@ -1374,7 +1374,7 @@ END IF ! JOE: use hrrr_diagnostics OR nwp diags, not both
               ,WSPD160=grid%wspd160                                &
               ,LWP=grid%lwp2d,IWP=grid%iwp2d,SWP=grid%swp2d        &
               ,MAXCLDFRA=grid%maxcldfra                            &
-              ,MAXCLDFRA_pbl=grid%maxcldfra_bl                     &
+              ,MAXCLDFRA_pbl=grid%maxcldfra_pbl                    &
               ,UP_HELI_MAX=grid%up_heli_max                        &
               ,W_UP_MAX=grid%w_up_max,W_DN_MAX=grid%w_dn_max       &
               ,ZNW=grid%znw,W_COLMEAN=grid%w_colmean               &
